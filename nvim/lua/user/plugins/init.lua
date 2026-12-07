@@ -191,7 +191,7 @@ return {
       vim.lsp.config.texlab = {
         cmd = { "texlab" },
         filetypes = { "tex", "plaintex", "bib" },
-        root_markers = { ".git", "main.tex" },
+        root_markers = { ".git", "master.tex" },
   
         settings = {
           texlab = {
