@@ -6,6 +6,7 @@ set statusbar-home-tilde "true"
 set selection-clipboard "clipboard"
 set adjust-open "best-fit"
 set synctex "true"
+set page-padding 16
 
 # ── Recolor del PDF ──
 set recolor "true"
