@@ -78,7 +78,7 @@ if [ -d "$HOME/legacy-dotfiles/scripts" ]; then
 fi
 
 ln -sf ~/legacy-dotfiles/i3/config ~/.config/i3/config
-ln -sf ~/legacy-dotfiles/fastfetch/config.jsonc ~/.config/fastfetch/config.jsonc
+ln -sfn ~/legacy-dotfiles/fastfetch ~/.config/fastfetch
 ln -sf ~/legacy-dotfiles/polybar/config.ini ~/.config/polybar/config.ini
 ln -sf ~/legacy-dotfiles/rofi/config.rasi ~/.config/rofi/config.rasi
 ln -sf ~/legacy-dotfiles/picom/picom.conf ~/.config/picom/picom.conf
