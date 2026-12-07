@@ -28,4 +28,6 @@ alias td='~/legacy-dotfiles/scripts/to-do'
 # Git 
 alias git_all='git add . && git commit -m "changes" && git push'
 
+fastfetch
 to-do
+
