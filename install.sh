@@ -64,7 +64,7 @@ fi
 
 # --- Estructura de Dotfiles y Symlinks ---
 echo "[*] Creando symlinks de dotfiles y preparando scripts..."
-mkdir -p ~/.config/i3 ~/.config/polybar ~/.config/rofi ~/.config/kitty ~/.config/picom ~/.config/fastfetch ~/.local/bin
+mkdir -p ~/.config/i3 ~/.config/polybar ~/.config/rofi ~/.config/kitty ~/.config/picom ~/.config/zathura ~/.config/fastfetch ~/.local/bin
 
 # Otorgar permisos de ejecución a todos tus scripts locales
 if [ -d "$HOME/legacy-dotfiles/scripts" ]; then
@@ -83,6 +83,7 @@ ln -sf ~/legacy-dotfiles/polybar/config.ini ~/.config/polybar/config.ini
 ln -sf ~/legacy-dotfiles/rofi/config.rasi ~/.config/rofi/config.rasi
 ln -sf ~/legacy-dotfiles/picom/picom.conf ~/.config/picom/picom.conf
 ln -sf ~/legacy-dotfiles/kitty/kitty.conf ~/.config/kitty/kitty.conf
+ln -sf ~/legacy-dotfiles/zathura/zathurarc ~/.config/zathura/zathurarc
 
 # Enlaces compartidos
 ln -sfn ~/legacy-dotfiles/nvim ~/.config/nvim
