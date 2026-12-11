@@ -15,7 +15,7 @@ set recolor-darkcolor "#e3e5e5"
 set recolor-keephue "true"
 
 # ── Colores de la interfaz ──
-set default-bg "#1d2230"
+set default-bg "#15161e"
 set default-fg "#e3e5e5"
 
 set statusbar-bg "#15161e"
