@@ -2,9 +2,18 @@
 
 TODO_FILE="$HOME/.todo.tex"
 CACHE_DIR="$HOME/.cache/to-do-latex"
+
+# --- Configuración de LaTeX y estilo ---
+USER_PREAMBLE="$HOME/.config/to-do-latex/preamble.tex"
+TEX_ENGINE="pdflatex"   
+TEX_WIDTH="13cm"        
+DPI=165                 
+MAX_WIDTH=84
+MIN_WIDTH=56
+
 mkdir -p "$CACHE_DIR"
 
-# Paleta 
+# Paleta
 C_BORDER="\033[38;2;65;72;104m"    # #414868
 C_MUTED="\033[38;2;86;95;137m"     # #565f89
 C_BLUE="\033[38;2;122;162;247m"    # #7aa2f7
@@ -15,19 +24,113 @@ C_TEXT="\033[38;2;192;202;245m"    # #c0caf5
 C_STRIKE="\033[9m"
 C_RESET="\033[0m"
 
+clean_tex_preamble() {
+    awk '
+        /^[[:space:]]*\\begin\{document\}/ { exit }
+        /^[[:space:]]*\\documentclass/ {
+            if ($0 !~ /\{[^}]+\}/) { skip_dc=1 }
+            next
+        }
+        skip_dc {
+            if ($0 ~ /\{[^}]+\}/) { skip_dc=0 }
+            next
+        }
+        { print }
+    '
+}
+
+get_png_size() {
+    local file="$1"
+    local b1 b2 b3 b4 b5 b6 b7 b8
+    read -r b1 b2 b3 b4 b5 b6 b7 b8 < <(od -An -t u1 -j 16 -N 8 "$file" | tr '\n' ' ')
+    img_w=$(( (b1 << 24) | (b2 << 16) | (b3 << 8) | b4 ))
+    img_h=$(( (b5 << 24) | (b6 << 16) | (b7 << 8) | b8 ))
+}
+
+cell_w=10
+cell_h=20
+read -r term_rows term_cols < <(stty size < /dev/tty 2>/dev/null || echo "24 $MAX_WIDTH")
+if win_size=$(kitty +kitten icat --print-window-size < /dev/tty 2>/dev/null) && [[ "$win_size" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+    win_w="${BASH_REMATCH[1]}"
+    win_h="${BASH_REMATCH[2]}"
+    if (( term_cols > 0 && term_rows > 0 )); then
+        cell_w=$(( win_w / term_cols ))
+        cell_h=$(( win_h / term_rows ))
+        (( cell_w < 1 )) && cell_w=10
+        (( cell_h < 1 )) && cell_h=20
+    fi
+fi
+
 if [ ! -f "$TODO_FILE" ]; then
     cat <<'EOF' > "$TODO_FILE"
-\task Resolver la ecuación de onda: $\nabla^2 \psi = \frac{1}{v^2} \frac{\partial^2 \psi}{\partial t^2}$
-\done Revisar los apuntes de la integral: $\int_0^\infty e^{-x^2} dx = \frac{\sqrt{\pi}}{2}$
+\task Supongamos que $f$ es suave y que $\mathcal{M}, \mathcal{G}$ son variedades.
+\done Revisar los apuntes de la integral: $\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$
 \task Tarea normal sin LaTeX
 EOF
 fi
 
-total_count=$(grep -cE '^[[:space:]]*\\(task|done)[[:space:]]+' "$TODO_FILE" || true)
-done_count=$(grep -cE '^[[:space:]]*\\done[[:space:]]+' "$TODO_FILE" || true)
+external_preamble=""
+preamble_dir=""
+if [ -f "$USER_PREAMBLE" ]; then
+    external_preamble=$(clean_tex_preamble < "$USER_PREAMBLE")
+    preamble_dir=$(dirname "$USER_PREAMBLE")
+fi
 
-# Encabezado 
-WIDTH=46
+local_preamble=""
+declare -a task_statuses=()
+declare -a task_contents=()
+
+current_status=""
+current_content=""
+
+while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*% ]] && continue
+    [[ "$line" =~ ^[[:space:]]*\\end\{document\} ]] && break
+
+    if [[ "$line" =~ ^[[:space:]]*\\(task|done)([[:space:]]+(.*))?$ ]]; then
+        if [ -n "$current_status" ]; then
+            task_statuses+=("$current_status")
+            task_contents+=("$current_content")
+        fi
+        current_status="${BASH_REMATCH[1]}"
+        current_content="${BASH_REMATCH[3]}"
+    elif [ -n "$current_status" ]; then
+        if [[ "$line" =~ [^[:space:]] ]]; then
+            if [ -n "$current_content" ]; then
+                current_content+=$'\n'"$line"
+            else
+                current_content="$line"
+            fi
+        fi
+    else
+        if [[ "$line" =~ [^[:space:]] ]]; then
+            local_preamble+="$line"$'\n'
+        fi
+    fi
+done < "$TODO_FILE"
+
+if [ -n "$current_status" ]; then
+    task_statuses+=("$current_status")
+    task_contents+=("$current_content")
+fi
+
+if [ -n "$local_preamble" ]; then
+    local_preamble=$(printf '%s\n' "$local_preamble" | clean_tex_preamble)
+fi
+
+combined_preamble="${external_preamble}"$'\n'"${local_preamble}"
+
+total_count=${#task_statuses[@]}
+done_count=0
+for st in "${task_statuses[@]}"; do
+    [ "$st" = "done" ] && ((done_count++))
+done
+
+# Ancho dinámico del borde
+WIDTH=$(( term_cols - 4 ))
+(( WIDTH > MAX_WIDTH )) && WIDTH=$MAX_WIDTH
+(( WIDTH < MIN_WIDTH )) && WIDTH=$MIN_WIDTH
+
 badge="${done_count}/${total_count}"
 fill_len=$(( WIDTH - 14 - ${#badge} ))
 (( fill_len < 1 )) && fill_len=1
@@ -35,43 +138,54 @@ fill=$(printf '─%.0s' $(seq 1 "$fill_len"))
 footer=$(printf '─%.0s' $(seq 1 "$WIDTH"))
 
 echo -e "${C_BORDER}╭─ ${C_BLUE} Tareas ${C_BORDER}${fill} ${C_PURPLE}${badge} ${C_BORDER}─╮${C_RESET}"
+echo -e "${C_BORDER}│${C_RESET}"
 
 if [ "$total_count" -eq 0 ]; then
     echo -e "${C_BORDER}│  ${C_MUTED}Sin tareas pendientes.${C_RESET}"
+    echo -e "${C_BORDER}│${C_RESET}"
 fi
 
-id=1
+for i in "${!task_statuses[@]}"; do
+    status="${task_statuses[$i]}"
+    task_content="${task_contents[$i]}"
+    num=$(printf '%02d' $(( i + 1 )))
 
-while read -u 3 -r line; do
-    if [[ "$line" =~ ^[[:space:]]*\\done ]]; then
-        status="done"
+    if [ "$status" = "done" ]; then
         box="${C_GREEN}󰄲${C_RESET}"
         text_style="${C_MUTED}${C_STRIKE}"
         tex_color="565F89"
     else
-        status="task"
         box="${C_BLUE}󰄱${C_RESET}"
         text_style="${C_TEXT}"
         tex_color="C0CAF5"
     fi
 
-    task_content=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*\\(task|done)[[:space:]]+//')
-    num=$(printf '%02d' "$id")
+    if [[ "$task_content" =~ \$[^$]+\$|\\\[|\\\(|\\begin\{|\\[a-zA-Z]+ ]]; then
+        hash=$(printf '%s|%s|%s|%s|%s|%s|rice_v4' \
+            "$status" "$task_content" "$TEX_ENGINE" "$TEX_WIDTH" "$DPI" "$combined_preamble" \
+            | md5sum | awk '{print $1}')
+        img_path="$CACHE_DIR/$hash.png"
 
-    # El hash incluye el estado para re-renderizar si pasa de \task a \done
-    hash=$(printf '%s|%s|rice_v1' "$status" "$task_content" | md5sum | awk '{print $1}')
-    img_path="$CACHE_DIR/$hash.png"
-
-    if [[ "$task_content" =~ \$.*\$|\\\[.*\\\] ]]; then
         if [ ! -f "$img_path" ]; then
             tex_file="$CACHE_DIR/$hash.tex"
 
             {
-                printf '%s\n' '\documentclass[preview,border={22pt 2pt 2pt 2pt}]{standalone}'
-                printf '%s\n' '\usepackage[utf8]{inputenc}'
+                # Margen izquierdo en 0pt porque ahora posicionamos directo en la columna 11
+                printf '\\documentclass[varwidth=%s,border={0pt 2pt 4pt 2pt}]{standalone}\n' "$TEX_WIDTH"
+                if [ -n "$external_preamble" ]; then
+                    printf '%s\n' "$external_preamble"
+                fi
+                if [ -n "$local_preamble" ]; then
+                    printf '%s\n' "$local_preamble"
+                fi
+                if [ "$TEX_ENGINE" = "pdflatex" ] && [[ "$combined_preamble" != *"inputenc"* ]]; then
+                    printf '%s\n' '\usepackage[utf8]{inputenc}'
+                fi
                 printf '%s\n' '\usepackage{amsmath,amsfonts,mathtools,amsthm,amssymb,mathrsfs,stmaryrd,bm,bbm}'
                 printf '%s\n' '\usepackage{xcolor}'
-                printf '%s\n' '\usepackage{cmbright}'
+                if [[ "$combined_preamble" != *"fontspec"* ]]; then
+                    printf '%s\n' '\usepackage{cmbright}'
+                fi
                 printf '%s\n' '\renewcommand{\implies}{\Rightarrow}'
                 printf '%s\n' '\renewcommand{\impliedby}{\Leftarrow}'
                 printf '%s\n' '\renewcommand{\iff}{\Leftrightarrow}'
@@ -82,23 +196,56 @@ while read -u 3 -r line; do
                 printf '%s\n' '\end{document}'
             } > "$tex_file"
 
-            pdflatex -interaction=nonstopmode -output-directory="$CACHE_DIR" "$tex_file" >/dev/null 2>&1
-            pdftocairo -png -transp -singlefile "$CACHE_DIR/$hash.pdf" "$CACHE_DIR/$hash" >/dev/null 2>&1
+            TEXINPUTS="${preamble_dir:+${preamble_dir}:}${TEXINPUTS:-}" \
+                "$TEX_ENGINE" -interaction=nonstopmode -halt-on-error -output-directory="$CACHE_DIR" "$tex_file" >/dev/null 2>&1
 
+            if [ -f "$CACHE_DIR/$hash.pdf" ]; then
+                pdftocairo -png -transp -r "$DPI" -singlefile "$CACHE_DIR/$hash.pdf" "$CACHE_DIR/$hash" >/dev/null 2>&1
+            fi
+
+            if [ ! -s "$img_path" ] && [ -f "$CACHE_DIR/$hash.log" ]; then
+                cp -f "$CACHE_DIR/$hash.log" "$CACHE_DIR/last_error.log"
+            fi
             rm -f "$CACHE_DIR/$hash.aux" "$CACHE_DIR/$hash.log" "$CACHE_DIR/$hash.pdf" "$CACHE_DIR/$hash.tex"
         fi
 
         if [ -s "$img_path" ]; then
-            echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}"
-            kitty +kitten icat --align left --transfer-mode=file "$img_path" < /dev/tty
+            get_png_size "$img_path"
+            img_rows=$(( (img_h + cell_h - 1) / cell_h ))
+            (( img_rows < 1 )) && img_rows=1
+
+            # 1. Imprime la cabecera de la tarea (con espacios finales para que no se corte el icono)
+            printf '%b│  %b%s  %b  \n' "$C_BORDER" "$C_MUTED" "$num" "$box"
+            # 2. Imprime el resto de filas del borde izquierdo que cubrirá la imagen
+            for (( r=2; r<=img_rows; r++ )); do
+                printf '%b│%b\n' "$C_BORDER" "$C_RESET"
+            done
+
+            # 3. Sube al inicio de la tarea, se coloca en columna 11 y dibuja el PNG sin mover el cursor
+            b64_path=$(printf '%s' "$img_path" | base64 | tr -d '\n')
+            printf '\033[%dA\033[11G' "$img_rows"
+            printf '\033_Ga=T,f=100,t=f,C=1,q=2;%s\033\\' "$b64_path"
+            # 4. Regresa al final del bloque
+            printf '\033[%dB\r' "$img_rows"
         else
-            echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${text_style}${task_content}${C_RESET} ${C_RED}󰅚 Error LaTeX${C_RESET}"
+            err_line=$(grep -m1 '^!' "$CACHE_DIR/last_error.log" 2>/dev/null || true)
+            echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${C_RED}󰅚 Error LaTeX${C_RESET}"
+            [ -n "$err_line" ] && echo -e "${C_BORDER}│         ${C_RED}${err_line}${C_RESET}"
+            echo -e "${C_BORDER}│         ${C_MUTED}Log completo: $CACHE_DIR/last_error.log${C_RESET}"
         fi
     else
-        echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${text_style}${task_content}${C_RESET}"
+        first_line=1
+        while IFS= read -r text_line; do
+            if [ "$first_line" -eq 1 ]; then
+                echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${text_style}${text_line}${C_RESET}"
+                first_line=0
+            else
+                echo -e "${C_BORDER}│         ${text_style}${text_line}${C_RESET}"
+            fi
+        done <<< "$task_content"
     fi
 
-    ((id++))
-done 3< <(grep -E '^[[:space:]]*\\(task|done)[[:space:]]+' "$TODO_FILE")
+    echo -e "${C_BORDER}│${C_RESET}"
+done
 
 echo -e "${C_BORDER}╰${footer}╯${C_RESET}\n"
