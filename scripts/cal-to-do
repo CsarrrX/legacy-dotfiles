@@ -1,0 +1,1282 @@
+#!/usr/bin/env python3
+"""
+caltodo — Calendario + Agenda por horas vinculado a ~/.todo.tex
+Estilo Tokyo Night con navegación tipo Neovim. Sin dependencias externas.
+"""
+
+import calendar
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import tty
+import unicodedata
+import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+# --- Rutas ---
+TODO_FILE = Path.home() / ".todo.tex"
+CONFIG_DIR = Path.home() / ".config" / "to-do-latex"
+EVENTS_FILE = CONFIG_DIR / "events.json"
+
+# --- Paleta Tokyo Night (idéntica a tu script) ---
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+STRIKE = "\033[9m"
+
+C_BORDER = "\033[38;2;65;72;104m"      # #414868
+C_MUTED = "\033[38;2;86;95;137m"       # #565f89
+C_BLUE = "\033[38;2;122;162;247m"      # #7aa2f7
+C_CYAN = "\033[38;2;125;207;255m"      # #7dcfff
+C_PURPLE = "\033[38;2;187;154;247m"    # #bb9af7
+C_GREEN = "\033[38;2;158;206;106m"     # #9ece6a
+C_YELLOW = "\033[38;2;224;175;104m"    # #e0af68
+C_RED = "\033[38;2;247;118;142m"       # #f7768e
+C_TEXT = "\033[38;2;192;202;245m"      # #c0caf5
+
+BG_SEL = "\033[48;2;40;52;87m"         # #283457 (selección)
+BG_TODAY = "\033[48;2;36;40;59m"       # #24283b (sutil para hoy)
+BG_MODAL = "\033[48;2;26;27;38m"       # #1a1b26 (fondo modal)
+
+MESES = [
+    "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
+]
+DIAS_CORTOS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+DIAS_LARGOS = [
+    "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"
+]
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+TASK_HEADER_RE = re.compile(r"^([ \t]*)\\(task|done)(?:[ \t]+(.*))?$")
+DATE_TAG_RE = re.compile(
+    r"(?:\s+)@(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})\s*$"
+)
+
+RESIZED = False
+
+
+def on_resize(_signum, _frame):
+    global RESIZED
+    RESIZED = True
+
+
+# --- Utilidades de texto / ancho visual ---
+def char_width(ch: str) -> int:
+    code = ord(ch)
+    if code < 32 or (0x7F <= code < 0xA0):
+        return 0
+    # Iconos Nerd Font (Private Use Area) ocupan 1 celda en Kitty
+    if (0xE000 <= code <= 0xF8FF) or (0xF0000 <= code <= 0xFFFFF):
+        return 1
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def vis_len(s: str) -> int:
+    plain = ANSI_RE.sub("", s)
+    return sum(char_width(c) for c in plain)
+
+
+def trunc(s: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ""
+    out = []
+    w = 0
+    for ch in s:
+        cw = char_width(ch)
+        if w + cw > max_w:
+            if max_w >= 1 and out:
+                while out and w + 1 > max_w:
+                    w -= char_width(out.pop())
+                out.append("…")
+            return "".join(out)
+        out.append(ch)
+        w += cw
+    return "".join(out)
+
+
+def pad_ansi(s: str, width: int) -> str:
+    v = vis_len(s)
+    if v < width:
+        return s + (" " * (width - v))
+    return s
+
+
+def add_months(d: date, delta: int) -> date:
+    m = d.month - 1 + delta
+    y = d.year + m // 12
+    m = m % 12 + 1
+    last_day = calendar.monthrange(y, m)[1]
+    return date(y, m, min(d.day, last_day))
+
+
+def parse_date_str(s: str):
+    s = s.strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+# --- Manejo de ~/.todo.tex ---
+def load_todos():
+    """Lee ~/.todo.tex preservando estructura, preámbulo y tareas multilínea."""
+    if not TODO_FILE.exists():
+        TODO_FILE.write_text(
+            "\\task Ejemplo de tarea para hoy.\n"
+            "\\task Revisar apuntes con fecha. @"
+            f"{(date.today() + timedelta(days=2)).isoformat()}\n",
+            encoding="utf-8",
+        )
+
+    lines = TODO_FILE.read_text(encoding="utf-8").splitlines()
+    tasks = []
+    cur = None
+
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*%", line):
+            continue
+        if re.match(r"^\s*\\end\{document\}", line):
+            break
+
+        m = TASK_HEADER_RE.match(line)
+        if m:
+            if cur is not None:
+                tasks.append(cur)
+            cur = {
+                "start": idx,
+                "end": idx,
+                "status": m.group(2),
+                "raw_lines": [m.group(3) or ""],
+            }
+        elif cur is not None:
+            if line.strip():
+                cur["end"] = idx
+                cur["raw_lines"].append(line.strip())
+
+    if cur is not None:
+        tasks.append(cur)
+
+    for t in tasks:
+        joined = " ".join(x for x in t["raw_lines"] if x).strip()
+        dm = DATE_TAG_RE.search(joined)
+        if dm:
+            parsed = parse_date_str(dm.group(1))
+            t["due_date"] = parsed
+            t["text"] = joined[: dm.start()].strip() if parsed else joined
+        else:
+            t["due_date"] = None
+            t["text"] = joined
+
+    return lines, tasks
+
+
+def toggle_todo(task):
+    lines = TODO_FILE.read_text(encoding="utf-8").splitlines()
+    idx = task["start"]
+    if 0 <= idx < len(lines):
+        new_cmd = "done" if task["status"] == "task" else "task"
+        lines[idx] = re.sub(
+            r"^([ \t]*)\\(task|done)(?=[ \t]|$)",
+            rf"\1\\{new_cmd}",
+            lines[idx],
+            count=1,
+        )
+        TODO_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def add_todo(text: str, due: date | None):
+    text = text.strip()
+    if not text:
+        return
+    entry = f"\\task {text}" + (f" @{due.isoformat()}" if due else "")
+    lines = (
+        TODO_FILE.read_text(encoding="utf-8").splitlines()
+        if TODO_FILE.exists()
+        else []
+    )
+    insert_at = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*\\end\{document\}", ln):
+            insert_at = i
+            break
+    if insert_at is not None:
+        lines.insert(insert_at, entry)
+    else:
+        lines.append(entry)
+    TODO_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def delete_todo(task):
+    lines = TODO_FILE.read_text(encoding="utf-8").splitlines()
+    del lines[task["start"] : task["end"] + 1]
+    TODO_FILE.write_text(
+        ("\n".join(lines) + "\n") if lines else "", encoding="utf-8"
+    )
+
+
+# --- Manejo de eventos (JSON) ---
+def load_events():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not EVENTS_FILE.exists():
+        return []
+    try:
+        data = json.loads(EVENTS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save_events(events):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    EVENTS_FILE.write_text(
+        json.dumps(events, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+# --- Lectura de teclado en modo raw (UTF-8 + flechas + SIGWINCH) ---
+def read_key(fd: int) -> str:
+    global RESIZED
+    while True:
+        if RESIZED:
+            RESIZED = False
+            return "RESIZE"
+        r, _, _ = select.select([fd], [], [], 0.12)
+        if not r:
+            continue
+        b = os.read(fd, 1)
+        if not b:
+            return ""
+        if b == b"\x1b":
+            if select.select([fd], [], [], 0.03)[0]:
+                seq = b
+                while select.select([fd], [], [], 0.01)[0]:
+                    seq += os.read(fd, 1)
+                    if len(seq) >= 6:
+                        break
+                return {
+                    b"\x1b[A": "UP",
+                    b"\x1b[B": "DOWN",
+                    b"\x1b[C": "RIGHT",
+                    b"\x1b[D": "LEFT",
+                    b"\x1b[Z": "SHIFT_TAB",
+                    b"\x1b[3~": "DEL",
+                    b"\x1b[H": "HOME",
+                    b"\x1b[F": "END",
+                }.get(seq, "ESC")
+            return "ESC"
+        if b in (b"\r", b"\n"):
+            return "ENTER"
+        if b in (b"\x7f", b"\x08"):
+            return "BACKSPACE"
+        if b == b"\t":
+            return "TAB"
+        if b == b"\x03":
+            return "CTRL_C"
+        first = b[0]
+        if first >= 0xC0:
+            need = 3 if first >= 0xF0 else (2 if first >= 0xE0 else 1)
+            rest = b""
+            for _ in range(need):
+                if select.select([fd], [], [], 0.05)[0]:
+                    rest += os.read(fd, 1)
+            return (b + rest).decode("utf-8", errors="ignore")
+        return b.decode("utf-8", errors="ignore")
+
+
+# --- Motor de dibujo ---
+def move(row: int, col: int) -> str:
+    return f"\033[{row};{col}H"
+
+
+def draw_box(
+    buf,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    title: str = "",
+    badge: str = "",
+    border_col: str = C_BORDER,
+    title_col: str = C_BLUE,
+    badge_col: str = C_PURPLE,
+    lines=None,
+    bg: str = "",
+):
+    if w < 4 or h < 3:
+        return
+    inner = w - 2
+    lines = lines or []
+
+    # Borde superior con título y badge
+    left_part = f"─ {title_col}{BOLD}{title}{RESET}{bg}{border_col} " if title else ""
+    right_part = f" {badge_col}{badge}{RESET}{bg}{border_col} ─" if badge else ""
+    lw = vis_len(left_part)
+    rw = vis_len(right_part)
+
+    if lw + rw + 1 > inner:
+        max_t = max(1, inner - rw - 5)
+        left_part = f"─ {title_col}{BOLD}{trunc(title, max_t)}{RESET}{bg}{border_col} "
+        lw = vis_len(left_part)
+
+    fill = max(0, inner - lw - rw)
+    top = f"{bg}{border_col}╭{left_part}{'─' * fill}{right_part}╮{RESET}"
+    buf.append(move(y, x) + top)
+
+    # Contenido
+    for i in range(h - 2):
+        content = lines[i] if i < len(lines) else ""
+        row_str = (
+            f"{bg}{border_col}│{RESET}{bg}"
+            f"{pad_ansi(content, inner)}"
+            f"{RESET}{bg}{border_col}│{RESET}"
+        )
+        buf.append(move(y + 1 + i, x) + row_str)
+
+    # Borde inferior
+    buf.append(move(y + h - 1, x) + f"{bg}{border_col}╰{'─' * inner}╯{RESET}")
+
+
+# --- Aplicación principal ---
+class CalTodoApp:
+    def __init__(self):
+        self.view = "month"          # "month" | "week" | "day"
+        self.prev_view = "month"
+        self.sel_date = date.today()
+        self.day_pane = "hours"      # "hours" | "tasks"
+        self.hour_idx = datetime.now().hour
+        self.hour_scroll = max(0, self.hour_idx - 4)
+        self.task_idx = 0
+        self.task_scroll = 0
+        self.status_msg = ""
+
+        # Estado de modales
+        self.modal = None            # None | dict
+        self.tasks = []
+        self.events = []
+        self.reload_data()
+
+    def reload_data(self):
+        _, self.tasks = load_todos()
+        self.events = load_events()
+
+    def tasks_for_date(self, d: date):
+        today = date.today()
+        res = []
+        for t in self.tasks:
+            if t["due_date"] == d or (t["due_date"] is None and d == today):
+                res.append(t)
+        return res
+
+    def events_for_date(self, d: date):
+        iso = d.isoformat()
+        evs = [e for e in self.events if e.get("date") == iso]
+        evs.sort(key=lambda e: e.get("hour", "00:00"))
+        return evs
+
+    def build_hour_rows(self, d: date):
+        """Construye la lista 00:00..23:00 expandiendo horas con múltiples eventos."""
+        evs = self.events_for_date(d)
+        by_h = {h: [] for h in range(24)}
+        for ev in evs:
+            try:
+                hh = int(ev.get("hour", "00:00").split(":")[0])
+                hh = max(0, min(23, hh))
+            except ValueError:
+                hh = 0
+            by_h[hh].append(ev)
+
+        rows = []
+        for h in range(24):
+            if not by_h[h]:
+                rows.append({"hour": h, "event": None})
+            else:
+                for ev in by_h[h]:
+                    rows.append({"hour": h, "event": ev})
+        return rows
+
+    def enter_day_view(self):
+        self.prev_view = self.view
+        self.view = "day"
+        self.day_pane = "hours"
+        self.task_idx = 0
+        self.task_scroll = 0
+        rows = self.build_hour_rows(self.sel_date)
+
+        # Enfocar hora actual si es hoy, o primer evento, o 08:00
+        target_h = datetime.now().hour if self.sel_date == date.today() else None
+        if target_h is None:
+            evs = self.events_for_date(self.sel_date)
+            if evs:
+                try:
+                    target_h = int(evs[0]["hour"].split(":")[0])
+                except ValueError:
+                    target_h = 8
+            else:
+                target_h = 8
+
+        self.hour_idx = next(
+            (i for i, r in enumerate(rows) if r["hour"] == target_h), 0
+        )
+        self.hour_scroll = max(0, self.hour_idx - 4)
+
+    # --- Apertura de modales ---
+    def open_event_modal(self, default_hour="09:00", editing=None):
+        self.modal = {
+            "type": "form",
+            "action": "edit_event" if editing else "add_event",
+            "title": "󰥔 Editar evento" if editing else f"󰥔 Nuevo evento · {self.sel_date.strftime('%d/%m/%Y')}",
+            "event_id": editing["id"] if editing else None,
+            "fields": [
+                {"label": "Título", "value": editing["title"] if editing else ""},
+                {"label": "Hora (HH:MM)", "value": editing["hour"] if editing else default_hour},
+                {"label": "Mini descripción", "value": editing.get("desc", "") if editing else ""},
+            ],
+            "focus": 0,
+            "cursor": len(editing["title"]) if editing else 0,
+        }
+
+    def open_task_modal(self, undated=False):
+        default_d = "" if undated else self.sel_date.isoformat()
+        self.modal = {
+            "type": "form",
+            "action": "add_task",
+            "title": " Nueva tarea (.todo.tex)",
+            "fields": [
+                {"label": "Tarea (soporta LaTeX)", "value": ""},
+                {"label": "Fecha (YYYY-MM-DD, vacío = hoy sin fecha)", "value": default_d},
+            ],
+            "focus": 0,
+            "cursor": 0,
+        }
+
+    def open_confirm_modal(self, prompt: str, on_confirm):
+        self.modal = {
+            "type": "confirm",
+            "prompt": prompt,
+            "on_confirm": on_confirm,
+        }
+
+    def open_help_modal(self):
+        self.modal = {"type": "help"}
+
+    # --- Manejo de teclas en modales ---
+    def handle_modal_key(self, key: str):
+        m = self.modal
+        if m["type"] == "help":
+            if key in ("ESC", "q", "?", "ENTER", " "):
+                self.modal = None
+            return
+
+        if m["type"] == "confirm":
+            if key in ("s", "S", "y", "Y", "ENTER"):
+                m["on_confirm"]()
+                self.modal = None
+            elif key in ("n", "N", "ESC", "q"):
+                self.modal = None
+            return
+
+        if m["type"] == "form":
+            fld = m["fields"][m["focus"]]
+            val = fld["value"]
+            cur = m["cursor"]
+
+            if key == "ESC":
+                self.modal = None
+                return
+            if key in ("TAB", "DOWN"):
+                m["focus"] = (m["focus"] + 1) % len(m["fields"])
+                m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                return
+            if key in ("SHIFT_TAB", "UP"):
+                m["focus"] = (m["focus"] - 1) % len(m["fields"])
+                m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                return
+            if key == "ENTER":
+                if m["focus"] < len(m["fields"]) - 1:
+                    m["focus"] += 1
+                    m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                    return
+                self.submit_form(m)
+                return
+            if key == "LEFT":
+                m["cursor"] = max(0, cur - 1)
+                return
+            if key == "RIGHT":
+                m["cursor"] = min(len(val), cur + 1)
+                return
+            if key == "HOME":
+                m["cursor"] = 0
+                return
+            if key == "END":
+                m["cursor"] = len(val)
+                return
+            if key == "BACKSPACE":
+                if cur > 0:
+                    fld["value"] = val[: cur - 1] + val[cur:]
+                    m["cursor"] = cur - 1
+                return
+            if key == "DEL":
+                if cur < len(val):
+                    fld["value"] = val[:cur] + val[cur + 1 :]
+                return
+            if len(key) == 1 and ord(key) >= 32:
+                fld["value"] = val[:cur] + key + val[cur:]
+                m["cursor"] = cur + 1
+
+    def submit_form(self, m):
+        action = m["action"]
+        if action in ("add_event", "edit_event"):
+            title = m["fields"][0]["value"].strip()
+            hour_raw = m["fields"][1]["value"].strip()
+            desc = m["fields"][2]["value"].strip()
+            if not title:
+                self.status_msg = f"{C_RED}El título no puede estar vacío.{RESET}"
+                return
+            # Validar/normalizar HH:MM
+            hm = re.match(r"^(\d{1,2})(?::(\d{1,2}))?$", hour_raw)
+            if not hm:
+                self.status_msg = f"{C_RED}Hora inválida (usa HH:MM, ej. 14:30).{RESET}"
+                return
+            hh = int(hm.group(1))
+            mm = int(hm.group(2) or "0")
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                self.status_msg = f"{C_RED}Hora fuera de rango (00:00–23:59).{RESET}"
+                return
+            hour_fmt = f"{hh:02d}:{mm:02d}"
+
+            if action == "add_event":
+                self.events.append({
+                    "id": uuid.uuid4().hex[:8],
+                    "date": self.sel_date.isoformat(),
+                    "hour": hour_fmt,
+                    "title": title,
+                    "desc": desc,
+                })
+                self.status_msg = f"{C_GREEN}Evento guardado ({hour_fmt}).{RESET}"
+            else:
+                for ev in self.events:
+                    if ev["id"] == m["event_id"]:
+                        ev["title"] = title
+                        ev["hour"] = hour_fmt
+                        ev["desc"] = desc
+                        break
+                self.status_msg = f"{C_GREEN}Evento actualizado.{RESET}"
+            save_events(self.events)
+            self.modal = None
+
+        elif action == "add_task":
+            text = m["fields"][0]["value"].strip()
+            d_raw = m["fields"][1]["value"].strip()
+            if not text:
+                self.status_msg = f"{C_RED}La tarea no puede estar vacía.{RESET}"
+                return
+            due = None
+            if d_raw:
+                due = parse_date_str(d_raw)
+                if not due:
+                    self.status_msg = f"{C_RED}Fecha inválida (usa YYYY-MM-DD o DD/MM/YYYY).{RESET}"
+                    return
+            add_todo(text, due)
+            self.reload_data()
+            self.status_msg = f"{C_GREEN}Tarea agregada a ~/.todo.tex{RESET}"
+            self.modal = None
+
+    # --- Abrir ~/.todo.tex en Neovim ---
+    def open_in_nvim(self, fd, old_tty):
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        editor = os.environ.get("EDITOR", "nvim")
+        try:
+            subprocess.run([editor, str(TODO_FILE)], check=False)
+        finally:
+            tty.setraw(fd)
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+            self.reload_data()
+            self.status_msg = f"{C_BLUE}Recargado ~/.todo.tex{RESET}"
+
+    # --- Manejo de teclas principal ---
+    def handle_key(self, key: str, fd, old_tty) -> bool:
+        self.status_msg = ""
+        if key == "CTRL_C":
+            return False
+        if key == "RESIZE":
+            return True
+
+        if self.modal is not None:
+            self.handle_modal_key(key)
+            return True
+
+        # Teclas globales
+        if key == "?":
+            self.open_help_modal()
+            return True
+        if key == "v":
+            self.open_in_nvim(fd, old_tty)
+            return True
+        if key == "t":
+            self.sel_date = date.today()
+            if self.view == "day":
+                self.enter_day_view()
+            return True
+        if key == "m":
+            self.view = "month"
+            return True
+        if key == "w":
+            self.view = "week"
+            return True
+        if key == "a":
+            self.open_task_modal(undated=False)
+            return True
+        if key == "A":
+            self.open_task_modal(undated=True)
+            return True
+
+        # --- Vista Mensual ---
+        if self.view == "month":
+            if key == "q":
+                return False
+            elif key in ("h", "LEFT"):
+                self.sel_date -= timedelta(days=1)
+            elif key in ("l", "RIGHT"):
+                self.sel_date += timedelta(days=1)
+            elif key in ("k", "UP"):
+                self.sel_date -= timedelta(days=7)
+            elif key in ("j", "DOWN"):
+                self.sel_date += timedelta(days=7)
+            elif key == "H":
+                self.sel_date = add_months(self.sel_date, -1)
+            elif key == "L":
+                self.sel_date = add_months(self.sel_date, 1)
+            elif key == "e":
+                self.open_event_modal(default_hour="09:00")
+            elif key == "ENTER":
+                self.enter_day_view()
+            return True
+
+        # --- Vista Semanal ---
+        if self.view == "week":
+            if key == "q":
+                return False
+            elif key in ("k", "UP"):
+                self.sel_date -= timedelta(days=1)
+            elif key in ("j", "DOWN"):
+                self.sel_date += timedelta(days=1)
+            elif key in ("h", "LEFT", "H"):
+                self.sel_date -= timedelta(days=7)
+            elif key in ("l", "RIGHT", "L"):
+                self.sel_date += timedelta(days=7)
+            elif key == "e":
+                self.open_event_modal(default_hour="09:00")
+            elif key == "ENTER":
+                self.enter_day_view()
+            return True
+
+        # --- Vista Diaria (Horas + Tareas) ---
+        if self.view == "day":
+            if key in ("ESC", "q"):
+                self.view = self.prev_view
+                return True
+            if key == "H":
+                self.sel_date -= timedelta(days=1)
+                self.enter_day_view()
+                return True
+            if key == "L":
+                self.sel_date += timedelta(days=1)
+                self.enter_day_view()
+                return True
+            if key == "TAB":
+                self.day_pane = "tasks" if self.day_pane == "hours" else "hours"
+                return True
+            if key in ("h", "LEFT"):
+                self.day_pane = "hours"
+                return True
+            if key in ("l", "RIGHT"):
+                self.day_pane = "tasks"
+                return True
+
+            if self.day_pane == "hours":
+                rows = self.build_hour_rows(self.sel_date)
+                if key in ("j", "DOWN"):
+                    self.hour_idx = min(len(rows) - 1, self.hour_idx + 1)
+                elif key in ("k", "UP"):
+                    self.hour_idx = max(0, self.hour_idx - 1)
+                elif key == "g":
+                    self.hour_idx = 0
+                elif key == "G":
+                    self.hour_idx = len(rows) - 1
+                elif key == "e":
+                    h = rows[self.hour_idx]["hour"]
+                    self.open_event_modal(default_hour=f"{h:02d}:00")
+                elif key in ("ENTER", "c"):
+                    row = rows[self.hour_idx]
+                    if row["event"]:
+                        self.open_event_modal(editing=row["event"])
+                    else:
+                        self.open_event_modal(default_hour=f"{row['hour']:02d}:00")
+                elif key == "d":
+                    ev = rows[self.hour_idx]["event"]
+                    if ev:
+                        def _del(eid=ev["id"]):
+                            self.events = [x for x in self.events if x["id"] != eid]
+                            save_events(self.events)
+                            self.hour_idx = max(0, self.hour_idx - 1)
+                            self.status_msg = f"{C_YELLOW}Evento eliminado.{RESET}"
+                        self.open_confirm_modal(
+                            f"¿Borrar evento «{trunc(ev['title'], 30)}»?", _del
+                        )
+            else:
+                day_tasks = self.tasks_for_date(self.sel_date)
+                if day_tasks:
+                    self.task_idx = min(self.task_idx, len(day_tasks) - 1)
+                if key in ("j", "DOWN") and day_tasks:
+                    self.task_idx = min(len(day_tasks) - 1, self.task_idx + 1)
+                elif key in ("k", "UP") and day_tasks:
+                    self.task_idx = max(0, self.task_idx - 1)
+                elif key == "g":
+                    self.task_idx = 0
+                elif key == "G" and day_tasks:
+                    self.task_idx = len(day_tasks) - 1
+                elif key in (" ", "x", "ENTER") and day_tasks:
+                    toggle_todo(day_tasks[self.task_idx])
+                    self.reload_data()
+                elif key == "d" and day_tasks:
+                    t = day_tasks[self.task_idx]
+                    def _del_t(task_obj=t):
+                        delete_todo(task_obj)
+                        self.reload_data()
+                        self.task_idx = max(0, self.task_idx - 1)
+                        self.status_msg = f"{C_YELLOW}Tarea eliminada de ~/.todo.tex{RESET}"
+                    self.open_confirm_modal(
+                        f"¿Borrar tarea «{trunc(t['text'], 30)}»?", _del_t
+                    )
+                elif key == "e":
+                    self.open_event_modal(default_hour="09:00")
+
+        return True
+
+    # --- Renderizado ---
+    def render(self):
+        cols, rows = shutil.get_terminal_size((100, 30))
+        buf = ["\033[2J\033[H"]
+
+        if cols < 64 or rows < 18:
+            msg = "Terminal muy pequeña (mínimo 64x18)."
+            buf.append(move(max(1, rows // 2), max(1, (cols - len(msg)) // 2)))
+            buf.append(f"{C_RED}{msg}{RESET}")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            return
+
+        # Barra superior
+        today = date.today()
+        tab_m = f"{BG_SEL}{C_BLUE}{BOLD} [m] Mes {RESET}" if self.view == "month" else f"{C_MUTED} [m] Mes {RESET}"
+        tab_w = f"{BG_SEL}{C_BLUE}{BOLD} [w] Semana {RESET}" if self.view == "week" else f"{C_MUTED} [w] Semana {RESET}"
+        tab_d = f"{BG_SEL}{C_PURPLE}{BOLD} [Enter] Día {RESET}" if self.view == "day" else f"{C_MUTED} [Enter] Día {RESET}"
+        today_str = f"{C_MUTED}Hoy: {C_TEXT}{DIAS_CORTOS[today.weekday()]} {today.day:02d} {MESES[today.month][:3]} {today.year}{RESET}"
+
+        left_top = f" {C_BLUE}{BOLD}󰃭 CalTodo{RESET}  {tab_m} {tab_w} {tab_d}"
+        gap = max(1, cols - vis_len(left_top) - vis_len(today_str) - 1)
+        buf.append(move(1, 1) + left_top + (" " * gap) + today_str)
+
+        body_y = 2
+        body_h = rows - 3
+
+        if self.view == "month":
+            self.render_month(buf, cols, body_y, body_h)
+        elif self.view == "week":
+            self.render_week(buf, cols, body_y, body_h)
+        else:
+            self.render_day(buf, cols, body_y, body_h)
+
+        # Barra inferior de teclas (ayuda contextual)
+        self.render_footer(buf, cols, rows)
+
+        # Modal activo encima
+        if self.modal is not None:
+            self.render_modal(buf, cols, rows)
+
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+
+    def render_day_preview_lines(self, d: date, inner_w: int, max_lines: int):
+        lines = []
+        evs = self.events_for_date(d)
+        tasks = self.tasks_for_date(d)
+
+        lines.append(f" {C_PURPLE}{BOLD}󰥔 Eventos ({len(evs)}){RESET}")
+        if not evs:
+            lines.append(f"   {C_MUTED}Sin eventos programados.{RESET}")
+        else:
+            for ev in evs:
+                if len(lines) >= max_lines - 4:
+                    lines.append(f"   {C_MUTED}… (+ más en vista de día){RESET}")
+                    break
+                h = ev.get("hour", "--:--")
+                t = trunc(ev.get("title", ""), max(8, inner_w - 13))
+                lines.append(f"   {C_PURPLE}◆ {C_YELLOW}{h}{RESET}  {C_TEXT}{t}{RESET}")
+                desc = ev.get("desc", "").strip()
+                if desc and len(lines) < max_lines - 4:
+                    lines.append(f"            {C_MUTED}{trunc(desc, max(8, inner_w - 14))}{RESET}")
+
+        lines.append("")
+        done_c = sum(1 for t in tasks if t["status"] == "done")
+        lines.append(f" {C_BLUE}{BOLD} Tareas ({done_c}/{len(tasks)}){RESET}")
+        if not tasks:
+            lines.append(f"   {C_MUTED}Sin tareas para este día.{RESET}")
+        else:
+            for idx, t in enumerate(tasks, 1):
+                if len(lines) >= max_lines:
+                    lines.append(f"   {C_MUTED}… (+ más en vista de día){RESET}")
+                    break
+                num = f"{idx:02d}"
+                is_done = t["status"] == "done"
+                icon = f"{C_GREEN}󰄲{RESET}" if is_done else f"{C_BLUE}󰄱{RESET}"
+                tag = f" {C_MUTED}(sin fecha){RESET}" if t["due_date"] is None else ""
+                tag_w = 12 if t["due_date"] is None else 0
+                txt = trunc(t["text"], max(8, inner_w - 11 - tag_w))
+                style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
+                lines.append(f"   {C_MUTED}{num} {icon} {style}{txt}{RESET}{tag}")
+
+        return lines
+
+    def render_month(self, buf, cols: int, y: int, h: int):
+        left_w = min(48, max(46, cols // 2))
+        right_w = cols - left_w - 1
+        today = date.today()
+        cal = calendar.Calendar(firstweekday=0)
+        weeks = cal.monthdatescalendar(self.sel_date.year, self.sel_date.month)
+
+        inner_h = h - 2
+        tall_cells = inner_h >= (len(weeks) * 2 + 4)
+
+        cal_lines = [""]
+        hdr = " ".join(f"{C_CYAN}{d:^5}{RESET}" for d in DIAS_CORTOS)
+        cal_lines.append("  " + hdr)
+        cal_lines.append(f"  {C_BORDER}{'─' * 41}{RESET}")
+
+        for wk in weeks:
+            row_num = "  "
+            row_dot = "  "
+            for d in wk:
+                in_month = d.month == self.sel_date.month
+                is_sel = d == self.sel_date
+                is_today = d == today
+
+                tasks = self.tasks_for_date(d)
+                evs = self.events_for_date(d)
+                pend = sum(1 for t in tasks if t["status"] != "done")
+                done_only = len(tasks) > 0 and pend == 0
+
+                bg = BG_SEL if is_sel else (BG_TODAY if is_today else "")
+                if is_sel:
+                    fg = f"{C_BLUE}{BOLD}"
+                elif is_today:
+                    fg = f"{C_PURPLE}{BOLD}"
+                elif in_month:
+                    fg = C_TEXT
+                else:
+                    fg = C_MUTED
+
+                if tall_cells:
+                    cell_top = f"{bg}{fg}{d.day:^5}{RESET}"
+                    # Indicadores debajo del número
+                    ind_parts = []
+                    if pend > 0:
+                        ind_parts.append(f"{C_BLUE}●{min(pend, 9)}{RESET}{bg}")
+                    elif done_only:
+                        ind_parts.append(f"{C_GREEN}●{min(len(tasks), 9)}{RESET}{bg}")
+                    if evs:
+                        ind_parts.append(f"{C_PURPLE}◆{min(len(evs), 9)}{RESET}{bg}")
+
+                    ind_str = "".join(ind_parts)
+                    ind_vis = vis_len(ind_str)
+                    pad_l = (5 - ind_vis) // 2
+                    pad_r = 5 - ind_vis - pad_l
+                    cell_bot = f"{bg}{' ' * pad_l}{ind_str}{' ' * pad_r}{RESET}"
+
+                    row_num += cell_top + " "
+                    row_dot += cell_bot + " "
+                else:
+                    dot = ""
+                    if pend > 0:
+                        dot = f"{C_BLUE}•"
+                    elif evs:
+                        dot = f"{C_PURPLE}•"
+                    elif done_only:
+                        dot = f"{C_GREEN}•"
+                    else:
+                        dot = " "
+                    row_num += f"{bg}{fg} {d.day:2d}{dot}{RESET}{bg} {RESET} "
+
+            cal_lines.append(row_num)
+            if tall_cells:
+                cal_lines.append(row_dot)
+
+        while len(cal_lines) < inner_h - 1:
+            cal_lines.append("")
+        cal_lines.append(
+            f"  {C_BLUE}●{C_MUTED} tareas  {C_PURPLE}◆{C_MUTED} eventos  {C_GREEN}●{C_MUTED} hechas  {C_PURPLE}■{C_MUTED} hoy{RESET}"
+        )
+
+        iso_week = self.sel_date.isocalendar()[1]
+        draw_box(
+            buf, 1, y, left_w, h,
+            title=f"󰃭 {MESES[self.sel_date.month]} {self.sel_date.year}",
+            badge=f"Sem {iso_week}",
+            border_col=C_BLUE,
+            lines=cal_lines,
+        )
+
+        # Panel derecho: vista rápida del día seleccionado
+        day_tasks = self.tasks_for_date(self.sel_date)
+        done_c = sum(1 for t in day_tasks if t["status"] == "done")
+        r_lines = [""] + self.render_day_preview_lines(
+            self.sel_date, right_w - 2, h - 3
+        )
+        draw_box(
+            buf, left_w + 2, y, right_w, h,
+            title=f" {DIAS_LARGOS[self.sel_date.weekday()]} {self.sel_date.day} {MESES[self.sel_date.month][:3]}",
+            badge=f"{done_c}/{len(day_tasks)}",
+            border_col=C_BORDER,
+            lines=r_lines,
+        )
+
+    def render_week(self, buf, cols: int, y: int, h: int):
+        left_w = min(46, cols // 2)
+        right_w = cols - left_w - 1
+        today = date.today()
+        monday = self.sel_date - timedelta(days=self.sel_date.weekday())
+        iso_week = self.sel_date.isocalendar()[1]
+        inner_h = h - 2
+        spaced = inner_h >= 16
+
+        wk_lines = [""]
+        for i in range(7):
+            d = monday + timedelta(days=i)
+            is_sel = d == self.sel_date
+            is_today = d == today
+            tasks = self.tasks_for_date(d)
+            evs = self.events_for_date(d)
+            pend = sum(1 for t in tasks if t["status"] != "done")
+
+            bg = BG_SEL if is_sel else ""
+            day_col = C_PURPLE if is_today else (C_BLUE if is_sel else C_TEXT)
+            marker = f"{C_BLUE}▸" if is_sel else " "
+            t_badge = f"{C_BLUE}●{pend}{RESET}{bg}" if pend else (f"{C_GREEN}●{len(tasks)}{RESET}{bg}" if tasks else f"{C_MUTED}·{RESET}{bg}")
+            e_badge = f"{C_PURPLE}◆{len(evs)}{RESET}{bg}" if evs else ""
+
+            preview = ""
+            if evs:
+                preview = f"{C_YELLOW}{evs[0]['hour']} {C_MUTED}{trunc(evs[0]['title'], max(6, left_w - 27))}"
+            elif tasks:
+                preview = f"{C_MUTED}{trunc(tasks[0]['text'], max(6, left_w - 22))}"
+
+            line = (
+                f"{bg} {marker} {day_col}{BOLD}{DIAS_CORTOS[i]} {d.day:02d}{RESET}{bg} "
+                f"{t_badge} {e_badge}  {preview}{RESET}"
+            )
+            wk_lines.append(pad_ansi(line, left_w - 2) if is_sel else line)
+            if spaced and i < 6:
+                wk_lines.append(f"  {C_BORDER}{'·' * (left_w - 6)}{RESET}")
+
+        draw_box(
+            buf, 1, y, left_w, h,
+            title=f"󰨳 Semana {iso_week} · {MESES[self.sel_date.month]} {self.sel_date.year}",
+            badge=f"{monday.day:02d}–{(monday + timedelta(days=6)).day:02d}",
+            border_col=C_BLUE,
+            lines=wk_lines,
+        )
+
+        day_tasks = self.tasks_for_date(self.sel_date)
+        done_c = sum(1 for t in day_tasks if t["status"] == "done")
+        r_lines = [""] + self.render_day_preview_lines(
+            self.sel_date, right_w - 2, h - 3
+        )
+        draw_box(
+            buf, left_w + 2, y, right_w, h,
+            title=f" {DIAS_LARGOS[self.sel_date.weekday()]} {self.sel_date.day} {MESES[self.sel_date.month][:3]}",
+            badge=f"{done_c}/{len(day_tasks)}",
+            border_col=C_BORDER,
+            lines=r_lines,
+        )
+
+    def render_day(self, buf, cols: int, y: int, h: int):
+        left_w = max(36, int(cols * 0.56))
+        right_w = cols - left_w - 1
+        inner_h = h - 2
+
+        # --- Panel izquierdo: 00:00 a 23:00 ---
+        h_rows = self.build_hour_rows(self.sel_date)
+        self.hour_idx = max(0, min(self.hour_idx, len(h_rows) - 1))
+
+        # Ajustar scroll (reservamos 2 líneas abajo para ver descripción completa si existe)
+        list_h = max(4, inner_h - 3)
+        if self.hour_idx < self.hour_scroll:
+            self.hour_scroll = self.hour_idx
+        elif self.hour_idx >= self.hour_scroll + list_h:
+            self.hour_scroll = self.hour_idx - list_h + 1
+
+        now_h = datetime.now().hour if self.sel_date == date.today() else -1
+        left_lines = []
+        visible_slice = h_rows[self.hour_scroll : self.hour_scroll + list_h]
+
+        for offset, row in enumerate(visible_slice):
+            abs_i = self.hour_scroll + offset
+            is_sel = abs_i == self.hour_idx and self.day_pane == "hours"
+            bg = BG_SEL if is_sel else ""
+            hr = row["hour"]
+            ev = row["event"]
+            hr_col = C_RED if hr == now_h else (C_BLUE if is_sel else C_MUTED)
+            ptr = f"{C_BLUE}▸" if is_sel else " "
+
+            if ev:
+                e_hour = ev.get("hour", f"{hr:02d}:00")
+                desc = ev.get("desc", "").strip()
+                avail = max(8, left_w - 18)
+                label = ev["title"] + (f" — {desc}" if desc else "")
+                line = (
+                    f"{bg} {ptr} {hr_col}{e_hour}{RESET}{bg} "
+                    f"{C_PURPLE}◆ {C_TEXT}{BOLD}{trunc(label, avail)}{RESET}"
+                )
+            else:
+                line = (
+                    f"{bg} {ptr} {hr_col}{hr:02d}:00{RESET}{bg} "
+                    f"{C_BORDER}│{RESET}{bg} {C_MUTED}{'·' if is_sel else ''}{RESET}"
+                )
+            left_lines.append(pad_ansi(line, left_w - 2) if is_sel else line)
+
+        while len(left_lines) < list_h:
+            left_lines.append("")
+
+        # Mini barra de detalle del evento seleccionado
+        sel_ev = h_rows[self.hour_idx]["event"]
+        left_lines.append(f" {C_BORDER}{'─' * (left_w - 4)}{RESET}")
+        if sel_ev:
+            d_txt = sel_ev.get("desc", "").strip() or "Sin descripción."
+            left_lines.append(
+                f" {C_PURPLE}{sel_ev['hour']} {C_TEXT}{BOLD}{trunc(sel_ev['title'], left_w - 12)}{RESET}"
+            )
+            left_lines.append(
+                f" {C_MUTED}{trunc(d_txt, left_w - 4)}{RESET}"
+            )
+        else:
+            sel_h = h_rows[self.hour_idx]["hour"]
+            left_lines.append(
+                f" {C_MUTED}Hora libre ({sel_h:02d}:00) · pulsa {C_BLUE}Enter{C_MUTED} o {C_BLUE}e{C_MUTED} para agendar.{RESET}"
+            )
+
+        day_title = f"󰥔 {DIAS_LARGOS[self.sel_date.weekday()]} {self.sel_date.day} {MESES[self.sel_date.month]}"
+        draw_box(
+            buf, 1, y, left_w, h,
+            title=day_title,
+            badge="HOY" if self.sel_date == date.today() else str(self.sel_date.year),
+            border_col=C_BLUE if self.day_pane == "hours" else C_BORDER,
+            lines=left_lines,
+        )
+
+        # --- Panel derecho: Tareas de ~/.todo.tex ---
+        day_tasks = self.tasks_for_date(self.sel_date)
+        done_c = sum(1 for t in day_tasks if t["status"] == "done")
+        t_lines = [""]
+
+        if not day_tasks:
+            t_lines.append(f"  {C_MUTED}Sin tareas este día.{RESET}")
+            t_lines.append("")
+            t_lines.append(f"  {C_MUTED}Pulsa {C_BLUE}a{C_MUTED} para agregar una tarea.{RESET}")
+        else:
+            self.task_idx = max(0, min(self.task_idx, len(day_tasks) - 1))
+            t_list_h = max(3, inner_h - 2)
+            if self.task_idx < self.task_scroll:
+                self.task_scroll = self.task_idx
+            elif self.task_idx >= self.task_scroll + t_list_h:
+                self.task_scroll = self.task_idx - t_list_h + 1
+
+            for off, t in enumerate(day_tasks[self.task_scroll : self.task_scroll + t_list_h]):
+                abs_i = self.task_scroll + off
+                is_sel = abs_i == self.task_idx and self.day_pane == "tasks"
+                bg = BG_SEL if is_sel else ""
+                is_done = t["status"] == "done"
+                ptr = f"{C_BLUE}▸" if is_sel else " "
+                icon = f"{C_GREEN}󰄲{RESET}{bg}" if is_done else f"{C_BLUE}󰄱{RESET}{bg}"
+                style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
+                undated = f" {C_MUTED}[hoy]{RESET}{bg}" if t["due_date"] is None else ""
+                u_w = 6 if t["due_date"] is None else 0
+                txt = trunc(t["text"], max(8, right_w - 10 - u_w))
+                line = f"{bg} {ptr} {icon} {style}{txt}{RESET}{undated}"
+                t_lines.append(pad_ansi(line, right_w - 2) if is_sel else line)
+
+        draw_box(
+            buf, left_w + 2, y, right_w, h,
+            title=" Tareas (.todo.tex)",
+            badge=f"{done_c}/{len(day_tasks)}",
+            border_col=C_BLUE if self.day_pane == "tasks" else C_BORDER,
+            lines=t_lines,
+        )
+
+    def render_footer(self, buf, cols: int, rows: int):
+        if self.view in ("month", "week"):
+            keys = (
+                f" {C_BLUE}h/j/k/l{C_MUTED} mover  "
+                f"{C_BLUE}H/L{C_MUTED} {'mes' if self.view == 'month' else 'sem'}  "
+                f"{C_BLUE}Enter{C_MUTED} horas  "
+                f"{C_BLUE}m/w{C_MUTED} mes/sem  "
+                f"{C_BLUE}t{C_MUTED} hoy  "
+                f"{C_BLUE}a{C_MUTED} +tarea  "
+                f"{C_BLUE}e{C_MUTED} +evento  "
+                f"{C_BLUE}v{C_MUTED} nvim  "
+                f"{C_BLUE}?{C_MUTED} ayuda  "
+                f"{C_BLUE}q{C_MUTED} salir{RESET}"
+            )
+        else:
+            keys = (
+                f" {C_BLUE}j/k{C_MUTED} mover  "
+                f"{C_BLUE}Tab{C_MUTED} horas/tareas  "
+                f"{C_BLUE}H/L{C_MUTED} ±día  "
+                f"{C_BLUE}Enter/e{C_MUTED} +evento  "
+                f"{C_BLUE}a{C_MUTED} +tarea  "
+                f"{C_BLUE}x{C_MUTED} toggle  "
+                f"{C_BLUE}d{C_MUTED} borrar  "
+                f"{C_BLUE}v{C_MUTED} nvim  "
+                f"{C_BLUE}Esc{C_MUTED} volver{RESET}"
+            )
+
+        line = f" {self.status_msg}" if self.status_msg else keys
+        buf.append(move(rows, 1) + pad_ansi(line, cols))
+
+    def render_modal(self, buf, cols: int, rows: int):
+        m = self.modal
+        if m["type"] == "help":
+            w = min(64, cols - 4)
+            help_lines = [
+                "",
+                f" {C_PURPLE}{BOLD}Navegación general (estilo Neovim){RESET}",
+                f"  {C_BLUE}h / j / k / l{C_TEXT}   Moverse por días, horas o tareas",
+                f"  {C_BLUE}H / L{C_TEXT}           Mes / semana / día anterior o siguiente",
+                f"  {C_BLUE}m / w{C_TEXT}           Cambiar entre vista Mensual y Semanal",
+                f"  {C_BLUE}Enter{C_TEXT}           Abrir día seleccionado (00:00–23:00)",
+                f"  {C_BLUE}t{C_TEXT}               Ir al día de hoy",
+                f"  {C_BLUE}v{C_TEXT}               Editar ~/.todo.tex directo en Neovim",
+                "",
+                f" {C_PURPLE}{BOLD}Tareas y Eventos{RESET}",
+                f"  {C_BLUE}a{C_TEXT}               Nueva tarea con fecha en ~/.todo.tex",
+                f"  {C_BLUE}A{C_TEXT}               Nueva tarea sin fecha (sale hoy)",
+                f"  {C_BLUE}e{C_TEXT}               Nuevo evento (título, hora, descripción)",
+                f"  {C_BLUE}c / Enter{C_TEXT}       Editar evento en la hora seleccionada",
+                f"  {C_BLUE}x / Espacio{C_TEXT}     Marcar tarea como hecha/pendiente",
+                f"  {C_BLUE}d{C_TEXT}               Borrar tarea o evento seleccionado",
+                f"  {C_BLUE}Tab{C_TEXT}             Alternar panel Horas ↔ Tareas",
+                "",
+                f" {C_MUTED}Formato de fecha en .todo.tex: @YYYY-MM-DD al final.{RESET}",
+                f" {C_MUTED}Pulsa cualquier tecla (Esc / q / ?) para cerrar.{RESET}",
+            ]
+            h = min(len(help_lines) + 2, rows - 2)
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            draw_box(
+                buf, x, y, w, h,
+                title="󰋖 Atajos de teclado",
+                badge="?",
+                border_col=C_PURPLE,
+                lines=help_lines[: h - 2],
+                bg=BG_MODAL,
+            )
+            return
+
+        if m["type"] == "confirm":
+            w = min(54, cols - 4)
+            h = 5
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            c_lines = [
+                f" {C_TEXT}{trunc(m['prompt'], w - 4)}{RESET}",
+                "",
+                f" {C_RED}[s/Enter]{C_MUTED} Sí, borrar    {C_BLUE}[n/Esc]{C_MUTED} Cancelar{RESET}",
+            ]
+            draw_box(
+                buf, x, y, w, h,
+                title="󰆴 Confirmar",
+                border_col=C_RED,
+                title_col=C_RED,
+                lines=c_lines,
+                bg=BG_MODAL,
+            )
+            return
+
+        if m["type"] == "form":
+            w = min(62, cols - 4)
+            f_lines = [""]
+            for i, fld in enumerate(m["fields"]):
+                active = i == m["focus"]
+                lbl_col = C_BLUE if active else C_MUTED
+                f_lines.append(f" {lbl_col}{BOLD}{fld['label']}{RESET}")
+                val = fld["value"]
+                max_v = w - 8
+                if active:
+                    cur = m["cursor"]
+                    # Ventana horizontal si el texto es más largo que el input
+                    start = max(0, cur - max_v + 2)
+                    vis = val[start : start + max_v - 1]
+                    rel = cur - start
+                    before = vis[:rel]
+                    ch = vis[rel] if rel < len(vis) else " "
+                    after = vis[rel + 1 :] if rel < len(vis) else ""
+                    box_txt = f"{BG_SEL}{C_TEXT} {before}\033[7m{ch}\033[27m{after}"
+                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}{BG_MODAL}")
+                else:
+                    f_lines.append(
+                        f" {C_MUTED} {trunc(val, max_v) or '—'}{RESET}"
+                    )
+                f_lines.append("")
+
+            f_lines.append(
+                f" {C_BLUE}Tab/↓{C_MUTED} siguiente  {C_GREEN}Enter{C_MUTED} guardar  {C_RED}Esc{C_MUTED} cancelar{RESET}"
+            )
+            h = len(f_lines) + 2
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            draw_box(
+                buf, x, y, w, h,
+                title=m["title"],
+                border_col=C_BLUE,
+                lines=f_lines,
+                bg=BG_MODAL,
+            )
+
+    def run(self):
+        signal.signal(signal.SIGWINCH, on_resize)
+        fd = sys.stdin.fileno()
+        old_tty = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+            while True:
+                self.render()
+                key = read_key(fd)
+                if not self.handle_key(key, fd, old_tty):
+                    break
+        finally:
+            sys.stdout.write("\033[?25h\033[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+
+
+if __name__ == "__main__":
+    CalTodoApp().run()
