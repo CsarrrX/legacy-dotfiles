@@ -60,7 +60,7 @@ DIAS_LARGOS = [
 ]
 
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
-TASK_HEADER_RE = re.compile(r"^([ \t]*)\\(task|done)(?:[ \t]+(.*))?$")
+TASK_HEADER_RE = re.compile(r"^([ \t]*)\\(task|done)(!?)(?:[ \t]+(.*))?$")
 DATE_TAG_RE = re.compile(
     r"(?:\s+)@(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})\s*$"
 )
@@ -73,7 +73,7 @@ def on_resize(_signum, _frame):
     RESIZED = True
 
 
-# --- Utilidades de texto / ancho visual ---
+# --- Utilidades de texto / tiempo ---
 def char_width(ch: str) -> int:
     code = ord(ch)
     if code < 32 or (0x7F <= code < 0xA0):
@@ -137,6 +137,17 @@ def parse_date_str(s: str):
     return None
 
 
+def parse_hhmm(raw: str) -> str | None:
+    m = re.match(r"^(\d{1,2})(?::(\d{1,2}))?$", raw.strip())
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2) or "0")
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
+
+
 def time_to_mins(t: str) -> int:
     m = re.match(r"^(\d{1,2}):(\d{2})$", str(t).strip())
     if not m:
@@ -186,7 +197,8 @@ def load_todos():
                 "start": idx,
                 "end": idx,
                 "status": m.group(2),
-                "raw_lines": [m.group(3) or ""],
+                "important": bool(m.group(3)),
+                "raw_lines": [m.group(4) or ""],
             }
         elif cur is not None:
             if line.strip():
@@ -216,19 +228,34 @@ def toggle_todo(task):
     if 0 <= idx < len(lines):
         new_cmd = "done" if task["status"] == "task" else "task"
         lines[idx] = re.sub(
-            r"^([ \t]*)\\(task|done)(?=[ \t]|$)",
-            rf"\1\\{new_cmd}",
+            r"^([ \t]*)\\(task|done)(!?)(?=[ \t]|$)",
+            rf"\1\\{new_cmd}\3",
             lines[idx],
             count=1,
         )
         TODO_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def add_todo(text: str, due: date | None):
+def toggle_important(task):
+    lines = TODO_FILE.read_text(encoding="utf-8").splitlines()
+    idx = task["start"]
+    if 0 <= idx < len(lines):
+        bang = "" if task["important"] else "!"
+        lines[idx] = re.sub(
+            r"^([ \t]*)\\(task|done)(!?)(?=[ \t]|$)",
+            rf"\1\\\2{bang}",
+            lines[idx],
+            count=1,
+        )
+        TODO_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def add_todo(text: str, due: date | None, important: bool = False):
     text = text.strip()
     if not text:
         return
-    entry = f"\\task {text}" + (f" @{due.isoformat()}" if due else "")
+    bang = "!" if important else ""
+    entry = f"\\task{bang} {text}" + (f" @{due.isoformat()}" if due else "")
     lines = (
         TODO_FILE.read_text(encoding="utf-8").splitlines()
         if TODO_FILE.exists()
@@ -275,8 +302,37 @@ def save_events(events):
 
 
 # --- Manejo de horario fijo (horario.json) ---
+def ensure_schedule_file():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not SCHEDULE_FILE.exists():
+        template = {
+            "_guia": {
+                "fechas": "Formato YYYY-MM-DD para inicio y fin del periodo",
+                "dias_validos": ["lun", "mar", "mie", "jue", "vie", "sab", "dom"],
+                "excepciones_ejemplo": ["2027-02-01", ["2027-03-22", "2027-03-26"]],
+                "ejemplo_clase": {
+                    "titulo": "Nombre de la materia",
+                    "dias": ["lun", "mie"],
+                    "inicio": "14:00",
+                    "fin": "15:40",
+                    "desc": "Salón / Profesor (opcional)",
+                    "desde": "opcional: YYYY-MM-DD si difiere del periodo",
+                    "hasta": "opcional: YYYY-MM-DD si difiere del periodo",
+                },
+            },
+            "periodo": "Semestre",
+            "inicio": date.today().isoformat(),
+            "fin": (date.today() + timedelta(days=120)).isoformat(),
+            "excepciones": [],
+            "clases": [],
+        }
+        SCHEDULE_FILE.write_text(
+            json.dumps(template, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
 def load_schedule():
-    """Lee ~/.config/to-do-latex/horario.json (lo crea con guía si no existe)."""
     ensure_schedule_file()
     try:
         raw = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
@@ -333,35 +389,6 @@ def load_schedule():
         "excepciones": exc_ranges,
         "clases": clases,
     }
-
-def ensure_schedule_file():
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    if not SCHEDULE_FILE.exists():
-        template = {
-            "_guia": {
-                "fechas": "Formato YYYY-MM-DD para inicio y fin del periodo",
-                "dias_validos": ["lun", "mar", "mie", "jue", "vie", "sab", "dom"],
-                "excepciones_ejemplo": ["2027-02-01", ["2027-03-22", "2027-03-26"]],
-                "ejemplo_clase": {
-                    "titulo": "Nombre de la materia",
-                    "dias": ["lun", "mie"],
-                    "inicio": "14:00",
-                    "fin": "15:40",
-                    "desc": "Salón / Profesor (opcional)",
-                    "desde": "opcional: YYYY-MM-DD si difiere del periodo",
-                    "hasta": "opcional: YYYY-MM-DD si difiere del periodo",
-                },
-            },
-            "periodo": "Semestre",
-            "inicio": date.today().isoformat(),
-            "fin": (date.today() + timedelta(days=120)).isoformat(),
-            "excepciones": [],
-            "clases": [],
-        }
-        SCHEDULE_FILE.write_text(
-            json.dumps(template, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
 
 
 # --- Lectura de teclado en modo raw ---
@@ -489,10 +516,13 @@ class CalTodoApp:
 
     def tasks_for_date(self, d: date):
         today = date.today()
-        return [
+        res = [
             t for t in self.tasks
             if t["due_date"] == d or (t["due_date"] is None and d == today)
         ]
+        # Importantes pendientes primero
+        res.sort(key=lambda t: (t["status"] == "done", not t["important"]))
+        return res
 
     def classes_for_date(self, d: date):
         for d1, d2 in self.schedule.get("excepciones", []):
@@ -532,13 +562,17 @@ class CalTodoApp:
         return evs
 
     def agenda_for_date(self, d: date):
-        """Combina clases fijas + eventos puntuales ordenados por hora."""
         items = self.classes_for_date(d) + self.oneoff_events_for_date(d)
-        items.sort(key=lambda e: (time_to_mins(e.get("hour", "00:00")), 0 if e.get("recurring") else 1))
+        items.sort(
+            key=lambda e: (
+                time_to_mins(e.get("hour", "00:00")),
+                0 if e.get("recurring") else 1,
+            )
+        )
         return items
 
     def build_hour_rows(self, d: date):
-        """Construye la agenda 00:00..23:00 con bloques de clases y continuaciones."""
+        """Agenda 00:00..23:00 con bloques de clases/eventos y continuaciones."""
         items = self.agenda_for_date(d)
         by_h = {h: [] for h in range(24)}
         spans = {h: None for h in range(24)}
@@ -588,11 +622,16 @@ class CalTodoApp:
         self.modal = {
             "type": "form",
             "action": "edit_event" if editing else "add_event",
-            "title": "󰥔 Editar evento" if editing else f"󰥔 Nuevo evento · {self.sel_date.strftime('%d/%m/%Y')}",
+            "title": (
+                "󰥔 Editar evento"
+                if editing
+                else f"󰥔 Nuevo evento · {self.sel_date.strftime('%d/%m/%Y')}"
+            ),
             "event_id": editing["id"] if editing else None,
             "fields": [
                 {"label": "Título", "value": editing["title"] if editing else ""},
-                {"label": "Hora (HH:MM)", "value": editing["hour"] if editing else default_hour},
+                {"label": "Inicio (HH:MM)", "value": editing["hour"] if editing else default_hour},
+                {"label": "Fin (HH:MM, opcional)", "value": editing.get("end_hour", "") if editing else ""},
                 {"label": "Mini descripción", "value": editing.get("desc", "") if editing else ""},
             ],
             "focus": 0,
@@ -604,10 +643,11 @@ class CalTodoApp:
         self.modal = {
             "type": "form",
             "action": "add_task",
-            "title": " Nueva tarea (.todo.tex)",
+            "title": f" Nueva tarea ({TODO_FILE.name})",
             "fields": [
                 {"label": "Tarea (soporta LaTeX)", "value": ""},
                 {"label": "Fecha (YYYY-MM-DD, vacío = hoy sin fecha)", "value": default_d},
+                {"label": "Importante (s/n)", "value": "n"},
             ],
             "focus": 0,
             "cursor": 0,
@@ -691,45 +731,53 @@ class CalTodoApp:
         action = m["action"]
         if action in ("add_event", "edit_event"):
             title = m["fields"][0]["value"].strip()
-            hour_raw = m["fields"][1]["value"].strip()
-            desc = m["fields"][2]["value"].strip()
+            start_raw = m["fields"][1]["value"].strip()
+            end_raw = m["fields"][2]["value"].strip()
+            desc = m["fields"][3]["value"].strip()
             if not title:
                 self.status_msg = f"{C_RED}El título no puede estar vacío.{RESET}"
                 return
-            hm = re.match(r"^(\d{1,2})(?::(\d{1,2}))?$", hour_raw)
-            if not hm:
-                self.status_msg = f"{C_RED}Hora inválida (usa HH:MM, ej. 14:30).{RESET}"
+            hour_fmt = parse_hhmm(start_raw)
+            if not hour_fmt:
+                self.status_msg = f"{C_RED}Hora de inicio inválida (usa HH:MM, ej. 14:30).{RESET}"
                 return
-            hh = int(hm.group(1))
-            mm = int(hm.group(2) or "0")
-            if not (0 <= hh <= 23 and 0 <= mm <= 59):
-                self.status_msg = f"{C_RED}Hora fuera de rango (00:00–23:59).{RESET}"
-                return
-            hour_fmt = f"{hh:02d}:{mm:02d}"
+            end_fmt = ""
+            if end_raw:
+                end_fmt = parse_hhmm(end_raw)
+                if not end_fmt:
+                    self.status_msg = f"{C_RED}Hora de fin inválida (usa HH:MM, ej. 16:00).{RESET}"
+                    return
+                if time_to_mins(end_fmt) <= time_to_mins(hour_fmt):
+                    self.status_msg = f"{C_RED}La hora de fin debe ser posterior al inicio.{RESET}"
+                    return
 
+            rng_txt = f"{hour_fmt}–{end_fmt}" if end_fmt else hour_fmt
             if action == "add_event":
                 self.events.append({
                     "id": uuid.uuid4().hex[:8],
                     "date": self.sel_date.isoformat(),
                     "hour": hour_fmt,
+                    "end_hour": end_fmt,
                     "title": title,
                     "desc": desc,
                 })
-                self.status_msg = f"{C_GREEN}Evento guardado ({hour_fmt}).{RESET}"
+                self.status_msg = f"{C_GREEN}Evento guardado ({rng_txt}).{RESET}"
             else:
                 for ev in self.events:
                     if ev["id"] == m["event_id"]:
                         ev["title"] = title
                         ev["hour"] = hour_fmt
+                        ev["end_hour"] = end_fmt
                         ev["desc"] = desc
                         break
-                self.status_msg = f"{C_GREEN}Evento actualizado.{RESET}"
+                self.status_msg = f"{C_GREEN}Evento actualizado ({rng_txt}).{RESET}"
             save_events(self.events)
             self.modal = None
 
         elif action == "add_task":
             text = m["fields"][0]["value"].strip()
             d_raw = m["fields"][1]["value"].strip()
+            imp_raw = m["fields"][2]["value"].strip().lower()
             if not text:
                 self.status_msg = f"{C_RED}La tarea no puede estar vacía.{RESET}"
                 return
@@ -739,29 +787,47 @@ class CalTodoApp:
                 if not due:
                     self.status_msg = f"{C_RED}Fecha inválida (usa YYYY-MM-DD o DD/MM/YYYY).{RESET}"
                     return
-            add_todo(text, due)
+            imp = imp_raw in ("s", "si", "sí", "y", "yes", "1", "!")
+            add_todo(text, due, important=imp)
             self.reload_data()
             self.status_msg = f"{C_GREEN}Tarea agregada a {TODO_FILE.name}{RESET}"
             self.modal = None
 
-    # --- Abrir archivos en Neovim (siempre nvim) ---
-    def open_in_nvim(self, fd, old_tty, target: Path):
-        if target == SCHEDULE_FILE:
-            ensure_schedule_file()
+    # --- Ejecutar herramienta externa (Neovim / to-do) ---
+    def run_external(self, fd, old_tty, cmd: list[str], msg: str):
         sys.stdout.write("\033[?25h\033[?1049l")
         sys.stdout.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        editor = shutil.which("nvim") or "/usr/local/bin/nvim"
-        if not Path(editor).exists():
-            editor = os.environ.get("EDITOR", "nvim")
         try:
-            subprocess.run([editor, str(target)], check=False)
+            subprocess.run(cmd, check=False)
         finally:
             tty.setraw(fd)
             sys.stdout.write("\033[?1049h\033[?25l")
             sys.stdout.flush()
             self.reload_data()
-            self.status_msg = f"{C_BLUE}Recargado {target.name}{RESET}"
+            self.status_msg = msg
+
+    def open_in_nvim(self, fd, old_tty, target: Path):
+        if target == SCHEDULE_FILE:
+            ensure_schedule_file()
+        editor = shutil.which("nvim") or "/usr/local/bin/nvim"
+        if not Path(editor).exists():
+            editor = os.environ.get("EDITOR", "nvim")
+        self.run_external(
+            fd, old_tty, [editor, str(target)], f"{C_BLUE}Recargado {target.name}{RESET}"
+        )
+
+    def open_todo_app(self, fd, old_tty):
+        todo_bin = (
+            shutil.which("to-do")
+            or shutil.which("todo")
+            or str(Path(__file__).resolve().parent / "to-do")
+        )
+        if not Path(todo_bin).exists():
+            self.status_msg = f"{C_RED}No se encontró el script 'to-do' en tu PATH.{RESET}"
+            return
+        cmd = [todo_bin] + ([str(TODO_FILE)] if len(sys.argv) > 1 else [])
+        self.run_external(fd, old_tty, cmd, f"{C_BLUE}Sincronizado con {TODO_FILE.name}{RESET}")
 
     # --- Manejo de teclas principal ---
     def handle_key(self, key: str, fd, old_tty) -> bool:
@@ -784,6 +850,9 @@ class CalTodoApp:
             return True
         if key == "r":
             self.open_in_nvim(fd, old_tty, SCHEDULE_FILE)
+            return True
+        if key == "T":
+            self.open_todo_app(fd, old_tty)
             return True
         if key == "t":
             self.sel_date = date.today()
@@ -916,6 +985,9 @@ class CalTodoApp:
                 elif key in (" ", "x", "ENTER") and day_tasks:
                     toggle_todo(day_tasks[self.task_idx])
                     self.reload_data()
+                elif key in ("!", "i") and day_tasks:
+                    toggle_important(day_tasks[self.task_idx])
+                    self.reload_data()
                 elif key == "d" and day_tasks:
                     t = day_tasks[self.task_idx]
                     def _del_t(task_obj=t):
@@ -1012,16 +1084,17 @@ class CalTodoApp:
                 num = f"{idx:02d}"
                 is_done = t["status"] == "done"
                 icon = f"{C_GREEN}󰄲{RESET}" if is_done else f"{C_BLUE}󰄱{RESET}"
+                star = f"{C_YELLOW}★ " if t["important"] else ""
+                star_w = 2 if t["important"] else 0
                 tag = f" {C_MUTED}(sin fecha){RESET}" if t["due_date"] is None else ""
                 tag_w = 12 if t["due_date"] is None else 0
-                txt = trunc(t["text"], max(8, inner_w - 11 - tag_w))
+                txt = trunc(t["text"], max(8, inner_w - 11 - tag_w - star_w))
                 style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
-                lines.append(f"   {C_MUTED}{num} {icon} {style}{txt}{RESET}{tag}")
+                lines.append(f"   {C_MUTED}{num} {icon} {star}{style}{txt}{RESET}{tag}")
 
         return lines
 
     def build_month_indicator(self, pend: int, done_only: bool, n_tasks: int, n_evs: int, n_cls: int, bg: str) -> str:
-        """Arma indicadores centrados en <= 5 columnas."""
         tokens = []
         if pend > 0:
             tokens.append((f"{C_BLUE}●{min(pend, 9)}{RESET}{bg}", f"{C_BLUE}●{RESET}{bg}"))
@@ -1240,7 +1313,7 @@ class CalTodoApp:
                 e_hour = ev.get("hour", f"{hr:02d}:00")
                 end_h = ev.get("end_hour", "")
                 time_col = f"{e_hour}–{end_h}" if end_h else f"{e_hour:<11}"
-                t_fg = C_CYAN if is_cls else hr_col
+                t_fg = C_CYAN if is_cls else (C_YELLOW if end_h else hr_col)
                 ico = f"{C_CYAN}◈" if is_cls else f"{C_PURPLE}◆"
                 desc = ev.get("desc", "").strip()
                 avail = max(8, left_w - 20)
@@ -1250,11 +1323,12 @@ class CalTodoApp:
                     f"{ico} {C_TEXT}{BOLD}{trunc(label, avail)}{RESET}"
                 )
             elif span:
+                s_col = C_CYAN if span.get("recurring") else C_PURPLE
                 avail = max(8, left_w - 22)
                 cont = f"↳ {span['title']} (hasta {span['end_hour']})"
                 line = (
                     f"{bg} {ptr} {hr_col}{hr:02d}:00      {RESET}{bg} "
-                    f"{C_CYAN}┃{RESET}{bg} {C_MUTED}{trunc(cont, avail)}{RESET}"
+                    f"{s_col}┃{RESET}{bg} {C_MUTED}{trunc(cont, avail)}{RESET}"
                 )
             else:
                 line = (
@@ -1289,8 +1363,9 @@ class CalTodoApp:
             )
             left_lines.append(f" {C_MUTED}{trunc(d_txt, left_w - 4)}{RESET}")
         elif sel_span:
+            s_col = C_CYAN if sel_span.get("recurring") else C_PURPLE
             left_lines.append(
-                f" {C_CYAN}En curso: {C_TEXT}{trunc(sel_span['title'], left_w - 24)} ({sel_span['hour']}–{sel_span['end_hour']}){RESET}"
+                f" {s_col}En curso: {C_TEXT}{trunc(sel_span['title'], left_w - 26)} ({sel_span['hour']}–{sel_span['end_hour']}){RESET}"
             )
             left_lines.append(
                 f" {C_MUTED}Pulsa {C_BLUE}Enter{C_MUTED} o {C_BLUE}e{C_MUTED} para agendar un evento en esta hora.{RESET}"
@@ -1334,11 +1409,13 @@ class CalTodoApp:
                 is_done = t["status"] == "done"
                 ptr = f"{C_BLUE}▸" if is_sel else " "
                 icon = f"{C_GREEN}󰄲{RESET}{bg}" if is_done else f"{C_BLUE}󰄱{RESET}{bg}"
+                star = f"{C_YELLOW}★ {RESET}{bg}" if t["important"] else ""
+                s_w = 2 if t["important"] else 0
                 style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
                 undated = f" {C_MUTED}[hoy]{RESET}{bg}" if t["due_date"] is None else ""
                 u_w = 6 if t["due_date"] is None else 0
-                txt = trunc(t["text"], max(8, right_w - 10 - u_w))
-                line = f"{bg} {ptr} {icon} {style}{txt}{RESET}{undated}"
+                txt = trunc(t["text"], max(8, right_w - 10 - u_w - s_w))
+                line = f"{bg} {ptr} {icon} {star}{style}{txt}{RESET}{undated}"
                 t_lines.append(pad_ansi(line, right_w - 2) if is_sel else line)
 
         draw_box(
@@ -1356,9 +1433,9 @@ class CalTodoApp:
                 f"{C_BLUE}H/L{C_MUTED} {'mes' if self.view == 'month' else 'sem'}  "
                 f"{C_BLUE}Enter{C_MUTED} horas  "
                 f"{C_BLUE}m/w{C_MUTED} mes/sem  "
-                f"{C_BLUE}t{C_MUTED} hoy  "
                 f"{C_BLUE}a{C_MUTED} +tarea  "
                 f"{C_BLUE}e{C_MUTED} +evento  "
+                f"{C_PURPLE}T{C_MUTED} to-do  "
                 f"{C_BLUE}v{C_MUTED} .tex  "
                 f"{C_CYAN}r{C_MUTED} horario  "
                 f"{C_BLUE}?{C_MUTED} ayuda  "
@@ -1367,14 +1444,14 @@ class CalTodoApp:
         else:
             keys = (
                 f" {C_BLUE}j/k{C_MUTED} mover  "
-                f"{C_BLUE}Tab{C_MUTED} horas/tareas  "
+                f"{C_BLUE}Tab{C_MUTED} panel  "
                 f"{C_BLUE}H/L{C_MUTED} ±día  "
-                f"{C_BLUE}Enter/e{C_MUTED} +evento  "
+                f"{C_BLUE}Enter/e{C_MUTED} evento  "
                 f"{C_BLUE}a{C_MUTED} +tarea  "
-                f"{C_BLUE}x{C_MUTED} toggle  "
+                f"{C_BLUE}x{C_MUTED} hecha  "
+                f"{C_YELLOW}!{C_MUTED} imp  "
                 f"{C_BLUE}d{C_MUTED} borrar  "
-                f"{C_BLUE}v{C_MUTED} .tex  "
-                f"{C_CYAN}r{C_MUTED} horario  "
+                f"{C_PURPLE}T{C_MUTED} to-do  "
                 f"{C_BLUE}Esc{C_MUTED} volver{RESET}"
             )
 
@@ -1393,15 +1470,16 @@ class CalTodoApp:
                 f"  {C_BLUE}m / w{C_TEXT}           Cambiar entre vista Mensual y Semanal",
                 f"  {C_BLUE}Enter{C_TEXT}           Abrir día seleccionado (00:00–23:00)",
                 f"  {C_BLUE}t{C_TEXT}               Ir al día de hoy",
+                f"  {C_PURPLE}T{C_TEXT}               Abrir interfaz to-do (con LaTeX)",
                 f"  {C_BLUE}v{C_TEXT}               Editar {TODO_FILE.name} en Neovim",
                 f"  {C_CYAN}r{C_TEXT}               Editar horario.json en Neovim",
                 "",
                 f" {C_PURPLE}{BOLD}Tareas y Eventos{RESET}",
-                f"  {C_BLUE}a{C_TEXT}               Nueva tarea con fecha en {TODO_FILE.name}",
-                f"  {C_BLUE}A{C_TEXT}               Nueva tarea sin fecha (sale hoy)",
-                f"  {C_BLUE}e{C_TEXT}               Nuevo evento puntual (título, hora, desc)",
+                f"  {C_BLUE}a / A{C_TEXT}           Nueva tarea (con fecha / sin fecha)",
+                f"  {C_BLUE}e{C_TEXT}               Nuevo evento (título, inicio, fin, desc)",
                 f"  {C_BLUE}c / Enter{C_TEXT}       Editar evento en la hora seleccionada",
                 f"  {C_BLUE}x / Espacio{C_TEXT}     Marcar tarea como hecha/pendiente",
+                f"  {C_YELLOW}! / i{C_TEXT}           Marcar/quitar tarea importante (\\task!)",
                 f"  {C_BLUE}d{C_TEXT}               Borrar tarea o evento seleccionado",
                 f"  {C_BLUE}Tab{C_TEXT}             Alternar panel Horas ↔ Tareas",
                 "",

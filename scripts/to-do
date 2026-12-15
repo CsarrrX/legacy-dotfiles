@@ -1,251 +1,1227 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+"""
+to-do — Gestor de tareas con compilación LaTeX (Kitty Graphics) y 2 vistas.
+Vinculado a ~/.todo.tex y cal-to-do. Estilo Tokyo Night, navegación Neovim.
 
-TODO_FILE="$HOME/.todo.tex"
-CACHE_DIR="$HOME/.cache/to-do-latex"
+Uso:
+  to-do                  -> Abre la interfaz TUI (Vista 1: Hoy e Importantes)
+  to-do all              -> Abre la TUI directo en Vista 2 (Todas Pendientes)
+  to-do -p / --print     -> Imprime Vista 1 estática (ideal para .zshrc)
+  to-do -p all           -> Imprime Vista 2 estática
+  to-do /ruta/file.tex   -> Usa un archivo .tex específico
+"""
 
-# --- Configuración de LaTeX y estilo ---
-USER_PREAMBLE="$HOME/.config/to-do-latex/preamble.tex"
-TEX_ENGINE="pdflatex"   
-TEX_WIDTH="13cm"        
-DPI=165                 
-MAX_WIDTH=84
-MIN_WIDTH=56
+import base64
+import fcntl
+import hashlib
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import tty
+import unicodedata
+from datetime import date, datetime
+from pathlib import Path
 
-mkdir -p "$CACHE_DIR"
+# --- Configuración de rutas y LaTeX ---
+DEFAULT_TODO_FILE = Path.home() / ".todo.tex"
+CACHE_DIR = Path.home() / ".cache" / "to-do-latex"
+USER_PREAMBLE = Path.home() / ".config" / "to-do-latex" / "preamble.tex"
+TEX_ENGINE = "pdflatex"
+TEX_WIDTH = "13cm"
+DPI = 165
+MAX_STATIC_WIDTH = 84
+MIN_STATIC_WIDTH = 56
 
-# Paleta
-C_BORDER="\033[38;2;65;72;104m"    # #414868
-C_MUTED="\033[38;2;86;95;137m"     # #565f89
-C_BLUE="\033[38;2;122;162;247m"    # #7aa2f7
-C_PURPLE="\033[38;2;187;154;247m"  # #bb9af7
-C_GREEN="\033[38;2;158;206;106m"   # #9ece6a
-C_RED="\033[38;2;247;118;142m"     # #f7768e
-C_TEXT="\033[38;2;192;202;245m"    # #c0caf5
-C_STRIKE="\033[9m"
-C_RESET="\033[0m"
+# --- Paleta Tokyo Night ---
+RESET = "\033[0m"
+BOLD = "\033[1m"
+STRIKE = "\033[9m"
 
-clean_tex_preamble() {
-    awk '
-        /^[[:space:]]*\\begin\{document\}/ { exit }
-        /^[[:space:]]*\\documentclass/ {
-            if ($0 !~ /\{[^}]+\}/) { skip_dc=1 }
-            next
+C_BORDER = "\033[38;2;65;72;104m"      # #414868
+C_MUTED = "\033[38;2;86;95;137m"       # #565f89
+C_BLUE = "\033[38;2;122;162;247m"      # #7aa2f7
+C_CYAN = "\033[38;2;125;207;255m"      # #7dcfff
+C_PURPLE = "\033[38;2;187;154;247m"    # #bb9af7
+C_GREEN = "\033[38;2;158;206;106m"     # #9ece6a
+C_YELLOW = "\033[38;2;224;175;104m"    # #e0af68
+C_RED = "\033[38;2;247;118;142m"       # #f7768e
+C_TEXT = "\033[38;2;192;202;245m"      # #c0caf5
+
+BG_SEL = "\033[48;2;40;52;87m"         # #283457
+BG_MODAL = "\033[48;2;26;27;38m"       # #1a1b26
+
+MESES_CORTOS = [
+    "", "Ene", "Feb", "Mar", "Abr", "May", "Jun",
+    "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"
+]
+DIAS_CORTOS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+TASK_HEADER_RE = re.compile(r"^([ \t]*)\\(task|done)(!?)(?:[ \t]+(.*))?$")
+DATE_TAG_RE = re.compile(
+    r"(?:\s+)@(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})\s*$"
+)
+LATEX_RE = re.compile(r"\$[^$]+\$|\\\[|\\\(|\\begin\{|\\[a-zA-Z]+")
+
+RESIZED = False
+
+
+def on_resize(_signum, _frame):
+    global RESIZED
+    RESIZED = True
+
+
+# --- Utilidades de texto / terminal / Kitty ---
+def is_kitty() -> bool:
+    return bool(
+        os.environ.get("KITTY_WINDOW_ID")
+        or "kitty" in os.environ.get("TERM", "").lower()
+    )
+
+
+def char_width(ch: str) -> int:
+    code = ord(ch)
+    if code < 32 or (0x7F <= code < 0xA0):
+        return 0
+    if (0xE000 <= code <= 0xF8FF) or (0xF0000 <= code <= 0xFFFFF):
+        return 1
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def vis_len(s: str) -> int:
+    return sum(char_width(c) for c in ANSI_RE.sub("", s))
+
+
+def trunc(s: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ""
+    out = []
+    w = 0
+    for ch in s:
+        cw = char_width(ch)
+        if w + cw > max_w:
+            if max_w >= 1 and out:
+                while out and w + 1 > max_w:
+                    w -= char_width(out.pop())
+                out.append("…")
+            return "".join(out)
+        out.append(ch)
+        w += cw
+    return "".join(out)
+
+
+def pad_ansi(s: str, width: int) -> str:
+    v = vis_len(s)
+    return s + (" " * (width - v)) if v < width else s
+
+
+def parse_date_str(s: str):
+    if not s:
+        return None
+    s = s.strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def get_term_and_cell_size():
+    """Obtiene (rows, cols, cell_w, cell_h) vía ioctl TIOCGWINSZ con fallback a kitty."""
+    rows, cols, xpix, ypix = 24, MAX_STATIC_WIDTH, 0, 0
+    try:
+        with open("/dev/tty", "rb") as tty_f:
+            buf = fcntl.ioctl(tty_f.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+            rows, cols, xpix, ypix = struct.unpack("HHHH", buf)
+    except OSError:
+        ts = shutil.get_terminal_size((MAX_STATIC_WIDTH, 24))
+        cols, rows = ts.columns, ts.lines
+
+    cell_w, cell_h = 10, 20
+    if cols > 0 and rows > 0 and xpix > 0 and ypix > 0:
+        cell_w = max(1, xpix // cols)
+        cell_h = max(1, ypix // rows)
+    elif is_kitty():
+        try:
+            with open("/dev/tty", "rb") as tty_f:
+                out = subprocess.check_output(
+                    ["kitty", "+kitten", "icat", "--print-window-size"],
+                    stdin=tty_f,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+            m = re.match(r"^(\d+)x(\d+)$", out)
+            if m and cols > 0 and rows > 0:
+                cell_w = max(1, int(m.group(1)) // cols)
+                cell_h = max(1, int(m.group(2)) // rows)
+        except Exception:
+            pass
+    return rows, cols, cell_w, cell_h
+
+
+def get_png_size(path: Path) -> tuple[int, int]:
+    try:
+        with path.open("rb") as f:
+            f.seek(16)
+            data = f.read(8)
+        if len(data) == 8:
+            return struct.unpack(">II", data)
+    except OSError:
+        pass
+    return 0, 0
+
+
+def kitty_clear_images() -> str:
+    return "\033_Ga=d,d=A,q=2;\033\\" if is_kitty() else ""
+
+
+def kitty_draw_image(path: Path, max_cols: int | None = None, cell_w: int = 10, cell_h: int = 20) -> str:
+    b64 = base64.b64encode(str(path).encode("utf-8")).decode("ascii")
+    extra = ""
+    if max_cols is not None:
+        w, h = get_png_size(path)
+        if w > 0 and h > 0:
+            img_cols = (w + cell_w - 1) // cell_w
+            img_rows = max(1, (h + cell_h - 1) // cell_h)
+            if img_cols > max_cols and max_cols > 4:
+                scaled_rows = max(1, round(img_rows * max_cols / img_cols))
+                extra = f",c={max_cols},r={scaled_rows}"
+    return f"\033_Ga=T,f=100,t=f,C=1,q=2{extra};{b64}\033\\"
+
+
+# --- Manejo de ~/.todo.tex y compilación LaTeX ---
+def clean_tex_preamble(text: str) -> str:
+    out = []
+    skip_dc = False
+    for line in text.splitlines():
+        if re.match(r"^\s*\\begin\{document\}", line):
+            break
+        if re.match(r"^\s*\\documentclass", line):
+            if not re.search(r"\{[^}]+\}", line):
+                skip_dc = True
+            continue
+        if skip_dc:
+            if re.search(r"\{[^}]+\}", line):
+                skip_dc = False
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def load_todos(todo_file: Path):
+    if not todo_file.exists():
+        todo_file.write_text(
+            "\\task Supongamos que $f$ es suave y que $\\mathcal{M}, \\mathcal{G}$ son variedades.\n"
+            "\\done Revisar los apuntes de la integral: $\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$\n"
+            "\\task! Tarea importante sin LaTeX\n",
+            encoding="utf-8",
+        )
+
+    ext_preamble = ""
+    preamble_dir = ""
+    if USER_PREAMBLE.exists():
+        ext_preamble = clean_tex_preamble(USER_PREAMBLE.read_text(encoding="utf-8"))
+        preamble_dir = str(USER_PREAMBLE.parent)
+
+    lines = todo_file.read_text(encoding="utf-8").splitlines()
+    local_lines = []
+    tasks = []
+    cur = None
+
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*%", line):
+            continue
+        if re.match(r"^\s*\\end\{document\}", line):
+            break
+
+        m = TASK_HEADER_RE.match(line)
+        if m:
+            if cur is not None:
+                tasks.append(cur)
+            cur = {
+                "start": idx,
+                "end": idx,
+                "status": m.group(2),
+                "important": bool(m.group(3)),
+                "raw_lines": [m.group(4) or ""],
+            }
+        elif cur is not None:
+            if line.strip():
+                cur["end"] = idx
+                cur["raw_lines"].append(line)
+        else:
+            if line.strip():
+                local_lines.append(line)
+
+    if cur is not None:
+        tasks.append(cur)
+
+    loc_preamble = clean_tex_preamble("\n".join(local_lines)) if local_lines else ""
+
+    for t in tasks:
+        raw_multiline = "\n".join(x for x in t["raw_lines"] if x.strip()).strip()
+        dm = DATE_TAG_RE.search(raw_multiline)
+        if dm:
+            parsed = parse_date_str(dm.group(1))
+            if parsed:
+                t["due_date"] = parsed
+                raw_multiline = raw_multiline[: dm.start()].rstrip()
+            else:
+                t["due_date"] = None
+        else:
+            t["due_date"] = None
+
+        t["tex_body"] = raw_multiline
+        t["text"] = " ".join(ln.strip() for ln in raw_multiline.splitlines() if ln.strip())
+        t["is_latex"] = bool(LATEX_RE.search(raw_multiline))
+
+    meta = {
+        "external_preamble": ext_preamble,
+        "local_preamble": loc_preamble,
+        "combined_preamble": f"{ext_preamble}\n{loc_preamble}",
+        "preamble_dir": preamble_dir,
+    }
+    return tasks, meta
+
+
+def toggle_todo(todo_file: Path, task):
+    lines = todo_file.read_text(encoding="utf-8").splitlines()
+    idx = task["start"]
+    if 0 <= idx < len(lines):
+        new_cmd = "done" if task["status"] == "task" else "task"
+        lines[idx] = re.sub(
+            r"^([ \t]*)\\(task|done)(!?)(?=[ \t]|$)",
+            rf"\1\\{new_cmd}\3",
+            lines[idx],
+            count=1,
+        )
+        todo_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def toggle_important(todo_file: Path, task):
+    lines = todo_file.read_text(encoding="utf-8").splitlines()
+    idx = task["start"]
+    if 0 <= idx < len(lines):
+        bang = "" if task["important"] else "!"
+        lines[idx] = re.sub(
+            r"^([ \t]*)\\(task|done)(!?)(?=[ \t]|$)",
+            rf"\1\\\2{bang}",
+            lines[idx],
+            count=1,
+        )
+        todo_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def add_todo(todo_file: Path, text: str, due: date | None, important: bool = False):
+    text = text.strip()
+    if not text:
+        return
+    bang = "!" if important else ""
+    entry = f"\\task{bang} {text}" + (f" @{due.isoformat()}" if due else "")
+    lines = todo_file.read_text(encoding="utf-8").splitlines() if todo_file.exists() else []
+    insert_at = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*\\end\{document\}", ln):
+            insert_at = i
+            break
+    if insert_at is not None:
+        lines.insert(insert_at, entry)
+    else:
+        lines.append(entry)
+    todo_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def delete_todo(todo_file: Path, task):
+    lines = todo_file.read_text(encoding="utf-8").splitlines()
+    del lines[task["start"] : task["end"] + 1]
+    todo_file.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+
+
+def compile_latex_task(task, meta) -> tuple[Path | None, str]:
+    """Compila (o recupera de caché) el PNG transparente para una tarea LaTeX."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    status = task["status"]
+    content = task["tex_body"]
+    tex_color = "565F89" if status == "done" else "C0CAF5"
+
+    key_str = (
+        f"{status}|{content}|{TEX_ENGINE}|{TEX_WIDTH}|{DPI}|"
+        f"{meta['combined_preamble']}|rice_v5"
+    )
+    h = hashlib.md5(key_str.encode("utf-8")).hexdigest()
+    img_path = CACHE_DIR / f"{h}.png"
+
+    if img_path.exists() and img_path.stat().st_size > 0:
+        return img_path, ""
+
+    tex_file = CACHE_DIR / f"{h}.tex"
+    pdf_file = CACHE_DIR / f"{h}.pdf"
+    log_file = CACHE_DIR / f"{h}.log"
+    aux_file = CACHE_DIR / f"{h}.aux"
+
+    doc = [f"\\documentclass[varwidth={TEX_WIDTH},border={{0pt 2pt 4pt 2pt}}]{{standalone}}"]
+    if meta["external_preamble"]:
+        doc.append(meta["external_preamble"])
+    if meta["local_preamble"]:
+        doc.append(meta["local_preamble"])
+    if TEX_ENGINE == "pdflatex" and "inputenc" not in meta["combined_preamble"]:
+        doc.append("\\usepackage[utf8]{inputenc}")
+    doc.append("\\usepackage{amsmath,amsfonts,mathtools,amsthm,amssymb,mathrsfs,stmaryrd,bm,bbm}")
+    doc.append("\\usepackage{xcolor}")
+    if "fontspec" not in meta["combined_preamble"]:
+        doc.append("\\usepackage{cmbright}")
+    doc.append("\\renewcommand{\\implies}{\\Rightarrow}")
+    doc.append("\\renewcommand{\\impliedby}{\\Leftarrow}")
+    doc.append("\\renewcommand{\\iff}{\\Leftrightarrow}")
+    doc.append(f"\\definecolor{{fg}}{{HTML}}{{{tex_color}}}")
+    doc.append("\\begin{document}")
+    doc.append("\\color{fg}")
+    doc.append(content)
+    doc.append("\\end{document}")
+
+    tex_file.write_text("\n".join(doc) + "\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    if meta["preamble_dir"]:
+        env["TEXINPUTS"] = f"{meta['preamble_dir']}:{env.get('TEXINPUTS', '')}"
+
+    subprocess.run(
+        [
+            TEX_ENGINE,
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            f"-output-directory={CACHE_DIR}",
+            str(tex_file),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        check=False,
+    )
+
+    if pdf_file.exists():
+        subprocess.run(
+            [
+                "pdftocairo",
+                "-png",
+                "-transp",
+                "-r",
+                str(DPI),
+                "-singlefile",
+                str(pdf_file),
+                str(CACHE_DIR / h),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    err_line = ""
+    if not (img_path.exists() and img_path.stat().st_size > 0):
+        if log_file.exists():
+            log_txt = log_file.read_text(encoding="utf-8", errors="ignore")
+            (CACHE_DIR / "last_error.log").write_text(log_txt, encoding="utf-8")
+            for ln in log_txt.splitlines():
+                if ln.startswith("!"):
+                    err_line = ln
+                    break
+        img_path = None
+
+    for tmp in (aux_file, log_file, pdf_file, tex_file):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return img_path, err_line
+
+
+# --- Filtrado de las 2 vistas ---
+def filter_view(tasks: list[dict], view: str) -> list[dict]:
+    """
+    view == 'today': Tareas de hoy (sin fecha o fecha == hoy) + importantes pendientes.
+    view == 'all':   Compendio de todas las tareas pendientes en general.
+    """
+    today = date.today()
+    if view == "today":
+        res = [
+            t for t in tasks
+            if t["due_date"] is None
+            or t["due_date"] == today
+            or (t["important"] and t["status"] == "task")
+        ]
+        # 1) Importantes pendientes, 2) Hoy pendientes, 3) Hechas
+        res.sort(
+            key=lambda t: (
+                t["status"] == "done",
+                not t["important"],
+                t["due_date"] or today,
+                t["start"],
+            )
+        )
+        return res
+
+    # Vista 2: Todas las pendientes
+    res = [t for t in tasks if t["status"] == "task"]
+    res.sort(
+        key=lambda t: (
+            t["due_date"] or today,
+            not t["important"],
+            t["start"],
+        )
+    )
+    return res
+
+
+def format_date_badge(d: date | None, bg: str = "") -> tuple[str, int]:
+    """Etiqueta compacta para fecha (vencida en rojo, hoy en cian, futura en morado)."""
+    today = date.today()
+    if d is None:
+        return "", 0
+    if d == today:
+        txt = "@hoy"
+        return f"{C_CYAN}{txt}{RESET}{bg}", len(txt)
+    txt = f"@{d.day:02d} {MESES_CORTOS[d.month]}"
+    if d.year != today.year:
+        txt += f" {str(d.year)[2:]}"
+    col = C_RED if d < today else C_PURPLE
+    return f"{col}{txt}{RESET}{bg}", len(txt)
+
+
+# --- Modo Estático (imprime debajo de fastfetch en .zshrc) ---
+def print_static(todo_file: Path, view: str = "today"):
+    tasks, meta = load_todos(todo_file)
+    shown = filter_view(tasks, view)
+    _, term_cols, cell_w, cell_h = get_term_and_cell_size()
+
+    width = max(MIN_STATIC_WIDTH, min(MAX_STATIC_WIDTH, term_cols - 4))
+    title = " Hoy e Importantes" if view == "today" else " Todas las Pendientes"
+    if view == "today":
+        done_c = sum(1 for t in shown if t["status"] == "done")
+        badge = f"{done_c}/{len(shown)}"
+    else:
+        badge = f"{len(shown)} pend."
+
+    title_vis = vis_len(title)
+    fill_len = max(1, width - title_vis - len(badge) - 6)
+    fill = "─" * fill_len
+    footer = "─" * width
+
+    print(f"{C_BORDER}╭─ {C_BLUE}{title} {C_BORDER}{fill} {C_PURPLE}{badge} {C_BORDER}─╮{RESET}")
+    print(f"{C_BORDER}│{RESET}")
+
+    if not shown:
+        msg = "Sin tareas para hoy ni importantes." if view == "today" else "Sin tareas pendientes."
+        print(f"{C_BORDER}│  {C_MUTED}{msg}{RESET}")
+        print(f"{C_BORDER}│{RESET}")
+    else:
+        kitty_ok = is_kitty()
+        for idx, t in enumerate(shown, 1):
+            num = f"{idx:02d}"
+            is_done = t["status"] == "done"
+            box = f"{C_GREEN}󰄲{RESET}" if is_done else f"{C_BLUE}󰄱{RESET}"
+            star = f"{C_YELLOW}★{RESET}" if t["important"] else " "
+            style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
+            d_badge, d_len = format_date_badge(t["due_date"])
+
+            if t["is_latex"] and kitty_ok:
+                img_path, err = compile_latex_task(t, meta)
+                if img_path:
+                    img_w, img_h = get_png_size(img_path)
+                    img_cols = max(1, (img_w + cell_w - 1) // cell_w)
+                    img_rows = max(1, (img_h + cell_h - 1) // cell_h)
+                    avail_cols = max(10, width - 12)
+                    if img_cols > avail_cols:
+                        img_rows = max(1, round(img_rows * avail_cols / img_cols))
+
+                    # Encabezado + fecha a la derecha si cabe sin solaparse
+                    right_tag = ""
+                    if d_badge:
+                        used_cols = min(img_cols, avail_cols)
+                        if 12 + used_cols + 2 + d_len <= width:
+                            pad_sp = max(2, width - 11 - d_len)
+                            right_tag = (" " * pad_sp) + d_badge
+                    sys.stdout.write(f"{C_BORDER}│  {C_MUTED}{num}  {box} {star} {right_tag}\n")
+                    for _ in range(img_rows - 1):
+                        sys.stdout.write(f"{C_BORDER}│{RESET}\n")
+                    sys.stdout.write(f"\033[{img_rows}A\033[12G")
+                    sys.stdout.write(kitty_draw_image(img_path, avail_cols, cell_w, cell_h))
+                    sys.stdout.write(f"\033[{img_rows}B\r")
+                    if d_badge and not right_tag:
+                        sys.stdout.write(f"{C_BORDER}│          {d_badge}\n")
+                    sys.stdout.flush()
+                else:
+                    print(f"{C_BORDER}│  {C_MUTED}{num}  {box} {star} {C_RED}󰅚 Error LaTeX{RESET}")
+                    if err:
+                        print(f"{C_BORDER}│          {C_RED}{err}{RESET}")
+                    print(f"{C_BORDER}│          {C_MUTED}Log: {CACHE_DIR / 'last_error.log'}{RESET}")
+            else:
+                lines = t["tex_body"].splitlines() or [t["text"]]
+                for li, ln in enumerate(lines):
+                    if li == 0:
+                        suffix = f"  {d_badge}" if (d_badge and len(lines) == 1) else ""
+                        print(f"{C_BORDER}│  {C_MUTED}{num}  {box} {star} {style}{ln}{RESET}{suffix}")
+                    else:
+                        suffix = f"  {d_badge}" if (d_badge and li == len(lines) - 1) else ""
+                        print(f"{C_BORDER}│          {style}{ln}{RESET}{suffix}")
+            print(f"{C_BORDER}│{RESET}")
+
+    print(f"{C_BORDER}╰{footer}╯{RESET}\n")
+
+
+# --- Motor TUI interactivo ---
+def read_key(fd: int) -> str:
+    global RESIZED
+    while True:
+        if RESIZED:
+            RESIZED = False
+            return "RESIZE"
+        r, _, _ = select.select([fd], [], [], 0.12)
+        if not r:
+            continue
+        b = os.read(fd, 1)
+        if not b:
+            return ""
+        if b == b"\x1b":
+            if select.select([fd], [], [], 0.03)[0]:
+                seq = b
+                while select.select([fd], [], [], 0.01)[0]:
+                    seq += os.read(fd, 1)
+                    if len(seq) >= 6:
+                        break
+                return {
+                    b"\x1b[A": "UP",
+                    b"\x1b[B": "DOWN",
+                    b"\x1b[C": "RIGHT",
+                    b"\x1b[D": "LEFT",
+                    b"\x1b[Z": "SHIFT_TAB",
+                    b"\x1b[3~": "DEL",
+                    b"\x1b[H": "HOME",
+                    b"\x1b[F": "END",
+                }.get(seq, "ESC")
+            return "ESC"
+        if b in (b"\r", b"\n"):
+            return "ENTER"
+        if b in (b"\x7f", b"\x08"):
+            return "BACKSPACE"
+        if b == b"\t":
+            return "TAB"
+        if b == b"\x03":
+            return "CTRL_C"
+        first = b[0]
+        if first >= 0xC0:
+            need = 3 if first >= 0xF0 else (2 if first >= 0xE0 else 1)
+            rest = b""
+            for _ in range(need):
+                if select.select([fd], [], [], 0.05)[0]:
+                    rest += os.read(fd, 1)
+            return (b + rest).decode("utf-8", errors="ignore")
+        return b.decode("utf-8", errors="ignore")
+
+
+def move(row: int, col: int) -> str:
+    return f"\033[{row};{col}H"
+
+
+def draw_box(
+    buf,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    title: str = "",
+    badge: str = "",
+    border_col: str = C_BORDER,
+    title_col: str = C_BLUE,
+    badge_col: str = C_PURPLE,
+    lines=None,
+    bg: str = "",
+):
+    if w < 4 or h < 3:
+        return
+    inner = w - 2
+    lines = lines or []
+
+    left_part = f"─ {title_col}{BOLD}{title}{RESET}{bg}{border_col} " if title else ""
+    right_part = f" {badge_col}{badge}{RESET}{bg}{border_col} ─" if badge else ""
+    lw = vis_len(left_part)
+    rw = vis_len(right_part)
+
+    if lw + rw + 1 > inner:
+        max_t = max(1, inner - rw - 5)
+        left_part = f"─ {title_col}{BOLD}{trunc(title, max_t)}{RESET}{bg}{border_col} "
+        lw = vis_len(left_part)
+
+    fill = max(0, inner - lw - rw)
+    top = f"{bg}{border_col}╭{left_part}{'─' * fill}{right_part}╮{RESET}"
+    buf.append(move(y, x) + top)
+
+    for i in range(h - 2):
+        content = lines[i] if i < len(lines) else ""
+        row_str = (
+            f"{bg}{border_col}│{RESET}{bg}"
+            f"{pad_ansi(content, inner)}"
+            f"{RESET}{bg}{border_col}│{RESET}"
+        )
+        buf.append(move(y + 1 + i, x) + row_str)
+
+    buf.append(move(y + h - 1, x) + f"{bg}{border_col}╰{'─' * inner}╯{RESET}")
+
+
+class TodoTUI:
+    def __init__(self, todo_file: Path, start_view: str = "today"):
+        self.todo_file = todo_file
+        self.view = start_view  # "today" | "all"
+        self.idx = 0
+        self.scroll = 0
+        self.status_msg = ""
+        self.modal = None
+        self.tasks = []
+        self.meta = {}
+        self.img_cache = {}
+        self.reload_data()
+
+    def reload_data(self):
+        self.tasks, self.meta = load_todos(self.todo_file)
+        self.img_cache.clear()
+        if is_kitty():
+            for t in self.tasks:
+                if t["is_latex"]:
+                    self.img_cache[t["start"]] = compile_latex_task(t, self.meta)
+
+    def current_list(self):
+        return filter_view(self.tasks, self.view)
+
+    def switch_view(self, new_view: str):
+        if self.view != new_view:
+            self.view = new_view
+            self.idx = 0
+            self.scroll = 0
+
+    def open_task_modal(self):
+        self.modal = {
+            "type": "form",
+            "title": f" Nueva tarea ({self.todo_file.name})",
+            "fields": [
+                {"label": "Tarea (soporta LaTeX)", "value": ""},
+                {"label": "Fecha (YYYY-MM-DD, vacío = hoy)", "value": ""},
+                {"label": "Importante (s/n)", "value": "n"},
+            ],
+            "focus": 0,
+            "cursor": 0,
         }
-        skip_dc {
-            if ($0 ~ /\{[^}]+\}/) { skip_dc=0 }
-            next
-        }
-        { print }
-    '
-}
 
-get_png_size() {
-    local file="$1"
-    local b1 b2 b3 b4 b5 b6 b7 b8
-    read -r b1 b2 b3 b4 b5 b6 b7 b8 < <(od -An -t u1 -j 16 -N 8 "$file" | tr '\n' ' ')
-    img_w=$(( (b1 << 24) | (b2 << 16) | (b3 << 8) | b4 ))
-    img_h=$(( (b5 << 24) | (b6 << 16) | (b7 << 8) | b8 ))
-}
+    def open_confirm_modal(self, prompt: str, on_confirm):
+        self.modal = {"type": "confirm", "prompt": prompt, "on_confirm": on_confirm}
 
-cell_w=10
-cell_h=20
-read -r term_rows term_cols < <(stty size < /dev/tty 2>/dev/null || echo "24 $MAX_WIDTH")
-if win_size=$(kitty +kitten icat --print-window-size < /dev/tty 2>/dev/null) && [[ "$win_size" =~ ^([0-9]+)x([0-9]+)$ ]]; then
-    win_w="${BASH_REMATCH[1]}"
-    win_h="${BASH_REMATCH[2]}"
-    if (( term_cols > 0 && term_rows > 0 )); then
-        cell_w=$(( win_w / term_cols ))
-        cell_h=$(( win_h / term_rows ))
-        (( cell_w < 1 )) && cell_w=10
-        (( cell_h < 1 )) && cell_h=20
-    fi
-fi
+    def open_help_modal(self):
+        self.modal = {"type": "help"}
 
-if [ ! -f "$TODO_FILE" ]; then
-    cat <<'EOF' > "$TODO_FILE"
-\task Supongamos que $f$ es suave y que $\mathcal{M}, \mathcal{G}$ son variedades.
-\done Revisar los apuntes de la integral: $\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$
-\task Tarea normal sin LaTeX
-EOF
-fi
+    def handle_modal_key(self, key: str):
+        m = self.modal
+        if m["type"] == "help":
+            if key in ("ESC", "q", "?", "ENTER", " "):
+                self.modal = None
+            return
+        if m["type"] == "confirm":
+            if key in ("s", "S", "y", "Y", "ENTER"):
+                m["on_confirm"]()
+                self.modal = None
+            elif key in ("n", "N", "ESC", "q"):
+                self.modal = None
+            return
+        if m["type"] == "form":
+            fld = m["fields"][m["focus"]]
+            val = fld["value"]
+            cur = m["cursor"]
 
-external_preamble=""
-preamble_dir=""
-if [ -f "$USER_PREAMBLE" ]; then
-    external_preamble=$(clean_tex_preamble < "$USER_PREAMBLE")
-    preamble_dir=$(dirname "$USER_PREAMBLE")
-fi
+            if key == "ESC":
+                self.modal = None
+                return
+            if key in ("TAB", "DOWN"):
+                m["focus"] = (m["focus"] + 1) % len(m["fields"])
+                m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                return
+            if key in ("SHIFT_TAB", "UP"):
+                m["focus"] = (m["focus"] - 1) % len(m["fields"])
+                m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                return
+            if key == "ENTER":
+                if m["focus"] < len(m["fields"]) - 1:
+                    m["focus"] += 1
+                    m["cursor"] = len(m["fields"][m["focus"]]["value"])
+                    return
+                text = m["fields"][0]["value"].strip()
+                d_raw = m["fields"][1]["value"].strip()
+                imp_raw = m["fields"][2]["value"].strip().lower()
+                if not text:
+                    self.status_msg = f"{C_RED}La tarea no puede estar vacía.{RESET}"
+                    return
+                due = None
+                if d_raw:
+                    due = parse_date_str(d_raw)
+                    if not due:
+                        self.status_msg = f"{C_RED}Fecha inválida (usa YYYY-MM-DD o DD/MM/YYYY).{RESET}"
+                        return
+                imp = imp_raw in ("s", "si", "sí", "y", "yes", "1", "!")
+                add_todo(self.todo_file, text, due, important=imp)
+                self.reload_data()
+                self.status_msg = f"{C_GREEN}Tarea agregada a {self.todo_file.name}{RESET}"
+                self.modal = None
+                return
+            if key == "LEFT":
+                m["cursor"] = max(0, cur - 1)
+            elif key == "RIGHT":
+                m["cursor"] = min(len(val), cur + 1)
+            elif key == "HOME":
+                m["cursor"] = 0
+            elif key == "END":
+                m["cursor"] = len(val)
+            elif key == "BACKSPACE":
+                if cur > 0:
+                    fld["value"] = val[: cur - 1] + val[cur:]
+                    m["cursor"] = cur - 1
+            elif key == "DEL":
+                if cur < len(val):
+                    fld["value"] = val[:cur] + val[cur + 1 :]
+            elif len(key) == 1 and ord(key) >= 32:
+                fld["value"] = val[:cur] + key + val[cur:]
+                m["cursor"] = cur + 1
 
-local_preamble=""
-declare -a task_statuses=()
-declare -a task_contents=()
+    def run_external(self, fd, old_tty, cmd: list[str], msg: str):
+        sys.stdout.write(kitty_clear_images() + "\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        try:
+            subprocess.run(cmd, check=False)
+        finally:
+            tty.setraw(fd)
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+            self.reload_data()
+            self.status_msg = msg
 
-current_status=""
-current_content=""
+    def handle_key(self, key: str, fd, old_tty) -> bool:
+        self.status_msg = ""
+        if key == "CTRL_C":
+            return False
+        if key == "RESIZE":
+            return True
 
-while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" =~ ^[[:space:]]*% ]] && continue
-    [[ "$line" =~ ^[[:space:]]*\\end\{document\} ]] && break
+        if self.modal is not None:
+            self.handle_modal_key(key)
+            return True
 
-    if [[ "$line" =~ ^[[:space:]]*\\(task|done)([[:space:]]+(.*))?$ ]]; then
-        if [ -n "$current_status" ]; then
-            task_statuses+=("$current_status")
-            task_contents+=("$current_content")
-        fi
-        current_status="${BASH_REMATCH[1]}"
-        current_content="${BASH_REMATCH[3]}"
-    elif [ -n "$current_status" ]; then
-        if [[ "$line" =~ [^[:space:]] ]]; then
-            if [ -n "$current_content" ]; then
-                current_content+=$'\n'"$line"
-            else
-                current_content="$line"
-            fi
-        fi
-    else
-        if [[ "$line" =~ [^[:space:]] ]]; then
-            local_preamble+="$line"$'\n'
-        fi
-    fi
-done < "$TODO_FILE"
+        shown = self.current_list()
+        if shown:
+            self.idx = max(0, min(self.idx, len(shown) - 1))
+        else:
+            self.idx = 0
 
-if [ -n "$current_status" ]; then
-    task_statuses+=("$current_status")
-    task_contents+=("$current_content")
-fi
+        if key == "q":
+            return False
+        if key == "?":
+            self.open_help_modal()
+            return True
+        if key == "1":
+            self.switch_view("today")
+            return True
+        if key == "2":
+            self.switch_view("all")
+            return True
+        if key in ("TAB", "h", "l", "LEFT", "RIGHT"):
+            self.switch_view("all" if self.view == "today" else "today")
+            return True
+        if key in ("j", "DOWN") and shown:
+            self.idx = min(len(shown) - 1, self.idx + 1)
+            return True
+        if key in ("k", "UP") and shown:
+            self.idx = max(0, self.idx - 1)
+            return True
+        if key == "g":
+            self.idx = 0
+            return True
+        if key == "G" and shown:
+            self.idx = len(shown) - 1
+            return True
+        if key in (" ", "x", "ENTER") and shown:
+            t = shown[self.idx]
+            toggle_todo(self.todo_file, t)
+            self.reload_data()
+            if self.view == "all" and t["status"] == "task":
+                self.status_msg = f"{C_GREEN}Tarea completada (✓){RESET}"
+            return True
+        if key in ("!", "i") and shown:
+            t = shown[self.idx]
+            toggle_important(self.todo_file, t)
+            self.reload_data()
+            self.status_msg = (
+                f"{C_MUTED}Quitada de importantes.{RESET}"
+                if t["important"]
+                else f"{C_YELLOW}★ Marcada como importante.{RESET}"
+            )
+            return True
+        if key == "a":
+            self.open_task_modal()
+            return True
+        if key == "d" and shown:
+            t = shown[self.idx]
+            def _del(task_obj=t):
+                delete_todo(self.todo_file, task_obj)
+                self.reload_data()
+                self.idx = max(0, self.idx - 1)
+                self.status_msg = f"{C_YELLOW}Tarea eliminada.{RESET}"
+            self.open_confirm_modal(f"¿Borrar «{trunc(t['text'], 30)}»?", _del)
+            return True
+        if key == "v":
+            editor = shutil.which("nvim") or "/usr/local/bin/nvim"
+            if not Path(editor).exists():
+                editor = os.environ.get("EDITOR", "nvim")
+            self.run_external(
+                fd, old_tty, [editor, str(self.todo_file)], f"{C_BLUE}Recargado {self.todo_file.name}{RESET}"
+            )
+            return True
+        if key == "c":
+            cal_bin = (
+                shutil.which("cal-to-do")
+                or str(Path(__file__).resolve().parent / "cal-to-do")
+            )
+            if not Path(cal_bin).exists():
+                self.status_msg = f"{C_RED}No se encontró 'cal-to-do' en tu PATH.{RESET}"
+                return True
+            cmd = [cal_bin] + ([str(self.todo_file)] if self.todo_file != DEFAULT_TODO_FILE else [])
+            self.run_external(fd, old_tty, cmd, f"{C_BLUE}Sincronizado con cal-to-do{RESET}")
+            return True
 
-if [ -n "$local_preamble" ]; then
-    local_preamble=$(printf '%s\n' "$local_preamble" | clean_tex_preamble)
-fi
+        return True
 
-combined_preamble="${external_preamble}"$'\n'"${local_preamble}"
+    def item_height(self, t: dict, avail_cols: int, cell_w: int, cell_h: int, kitty_ok: bool) -> int:
+        if t["is_latex"] and kitty_ok and self.modal is None:
+            img_path, _ = self.img_cache.get(t["start"], (None, ""))
+            if img_path:
+                w, h = get_png_size(img_path)
+                img_cols = max(1, (w + cell_w - 1) // cell_w)
+                img_rows = max(1, (h + cell_h - 1) // cell_h)
+                if img_cols > avail_cols and avail_cols > 4:
+                    img_rows = max(1, round(img_rows * avail_cols / img_cols))
+                return img_rows
+        return 1
 
-total_count=${#task_statuses[@]}
-done_count=0
-for st in "${task_statuses[@]}"; do
-    [ "$st" = "done" ] && ((done_count++))
-done
+    def render(self):
+        rows, cols, cell_w, cell_h = get_term_and_cell_size()
+        kitty_ok = is_kitty()
+        buf = [kitty_clear_images(), "\033[2J\033[H"]
 
-# Ancho dinámico del borde
-WIDTH=$(( term_cols - 4 ))
-(( WIDTH > MAX_WIDTH )) && WIDTH=$MAX_WIDTH
-(( WIDTH < MIN_WIDTH )) && WIDTH=$MIN_WIDTH
+        if cols < 54 or rows < 14:
+            msg = "Terminal muy pequeña (mínimo 54x14)."
+            buf.append(move(max(1, rows // 2), max(1, (cols - len(msg)) // 2)))
+            buf.append(f"{C_RED}{msg}{RESET}")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            return
 
-badge="${done_count}/${total_count}"
-fill_len=$(( WIDTH - 14 - ${#badge} ))
-(( fill_len < 1 )) && fill_len=1
-fill=$(printf '─%.0s' $(seq 1 "$fill_len"))
-footer=$(printf '─%.0s' $(seq 1 "$WIDTH"))
+        # Barra superior con las 2 vistas
+        today = date.today()
+        t1 = (
+            f"{BG_SEL}{C_BLUE}{BOLD} [1] Hoy e Importantes {RESET}"
+            if self.view == "today"
+            else f"{C_MUTED} [1] Hoy e Importantes {RESET}"
+        )
+        t2 = (
+            f"{BG_SEL}{C_PURPLE}{BOLD} [2] Todas Pendientes {RESET}"
+            if self.view == "all"
+            else f"{C_MUTED} [2] Todas Pendientes {RESET}"
+        )
+        today_str = f"{C_MUTED}{DIAS_CORTOS[today.weekday()]} {today.day:02d} {MESES_CORTOS[today.month]} {today.year}{RESET}"
+        left_top = f" {C_BLUE}{BOLD} To-Do{RESET}  {t1} {t2}"
+        gap = max(1, cols - vis_len(left_top) - vis_len(today_str) - 1)
+        buf.append(move(1, 1) + left_top + (" " * gap) + today_str)
 
-echo -e "${C_BORDER}╭─ ${C_BLUE} Tareas ${C_BORDER}${fill} ${C_PURPLE}${badge} ${C_BORDER}─╮${C_RESET}"
-echo -e "${C_BORDER}│${C_RESET}"
+        box_y = 2
+        box_h = rows - 3
+        box_w = cols
+        inner_w = box_w - 2
+        inner_h = box_h - 2
+        avail_cols = max(10, inner_w - 12)
 
-if [ "$total_count" -eq 0 ]; then
-    echo -e "${C_BORDER}│  ${C_MUTED}Sin tareas pendientes.${C_RESET}"
-    echo -e "${C_BORDER}│${C_RESET}"
-fi
+        shown = self.current_list()
+        if shown:
+            self.idx = max(0, min(self.idx, len(shown) - 1))
+        else:
+            self.idx = 0
+            self.scroll = 0
 
-for i in "${!task_statuses[@]}"; do
-    status="${task_statuses[$i]}"
-    task_content="${task_contents[$i]}"
-    num=$(printf '%02d' $(( i + 1 )))
+        # Ajustar scroll respetando alturas variables (ecuaciones LaTeX)
+        usable_h = max(2, inner_h - 1)
+        if shown:
+            heights = [self.item_height(t, avail_cols, cell_w, cell_h, kitty_ok) + 1 for t in shown]
+            if self.idx < self.scroll:
+                self.scroll = self.idx
+            while self.scroll < self.idx:
+                needed = sum(heights[self.scroll : self.idx + 1])
+                if needed <= usable_h:
+                    break
+                self.scroll += 1
 
-    if [ "$status" = "done" ]; then
-        box="${C_GREEN}󰄲${C_RESET}"
-        text_style="${C_MUTED}${C_STRIKE}"
-        tex_color="565F89"
-    else
-        box="${C_BLUE}󰄱${C_RESET}"
-        text_style="${C_TEXT}"
-        tex_color="C0CAF5"
-    fi
+        lines = [""]
+        pending_imgs = []
+        cur_inner_row = 1  # línea 0 es el margen superior en blanco
 
-    if [[ "$task_content" =~ \$[^$]+\$|\\\[|\\\(|\\begin\{|\\[a-zA-Z]+ ]]; then
-        hash=$(printf '%s|%s|%s|%s|%s|%s|rice_v4' \
-            "$status" "$task_content" "$TEX_ENGINE" "$TEX_WIDTH" "$DPI" "$combined_preamble" \
-            | md5sum | awk '{print $1}')
-        img_path="$CACHE_DIR/$hash.png"
+        if not shown:
+            empty_msg = (
+                "Sin tareas para hoy ni importantes."
+                if self.view == "today"
+                else "No hay tareas pendientes. ¡Todo listo!"
+            )
+            lines.append(f"  {C_MUTED}{empty_msg}{RESET}")
+            lines.append("")
+            lines.append(f"  {C_MUTED}Pulsa {C_BLUE}a{C_MUTED} para agregar una tarea o {C_BLUE}Tab{C_MUTED} para cambiar de vista.{RESET}")
+        else:
+            for abs_i in range(self.scroll, len(shown)):
+                t = shown[abs_i]
+                h_item = self.item_height(t, avail_cols, cell_w, cell_h, kitty_ok)
+                if cur_inner_row + h_item > inner_h:
+                    break
 
-        if [ ! -f "$img_path" ]; then
-            tex_file="$CACHE_DIR/$hash.tex"
+                is_sel = abs_i == self.idx
+                bg = BG_SEL if is_sel else ""
+                num = f"{abs_i + 1:02d}"
+                is_done = t["status"] == "done"
+                ptr = f"{C_BLUE}▸{RESET}{bg}" if is_sel else " "
+                icon = f"{C_GREEN}󰄲{RESET}{bg}" if is_done else f"{C_BLUE}󰄱{RESET}{bg}"
+                star = f"{C_YELLOW}★{RESET}{bg}" if t["important"] else " "
+                style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
+                d_badge, d_len = format_date_badge(t["due_date"], bg)
 
-            {
-                # Margen izquierdo en 0pt porque ahora posicionamos directo en la columna 11
-                printf '\\documentclass[varwidth=%s,border={0pt 2pt 4pt 2pt}]{standalone}\n' "$TEX_WIDTH"
-                if [ -n "$external_preamble" ]; then
-                    printf '%s\n' "$external_preamble"
-                fi
-                if [ -n "$local_preamble" ]; then
-                    printf '%s\n' "$local_preamble"
-                fi
-                if [ "$TEX_ENGINE" = "pdflatex" ] && [[ "$combined_preamble" != *"inputenc"* ]]; then
-                    printf '%s\n' '\usepackage[utf8]{inputenc}'
-                fi
-                printf '%s\n' '\usepackage{amsmath,amsfonts,mathtools,amsthm,amssymb,mathrsfs,stmaryrd,bm,bbm}'
-                printf '%s\n' '\usepackage{xcolor}'
-                if [[ "$combined_preamble" != *"fontspec"* ]]; then
-                    printf '%s\n' '\usepackage{cmbright}'
-                fi
-                printf '%s\n' '\renewcommand{\implies}{\Rightarrow}'
-                printf '%s\n' '\renewcommand{\impliedby}{\Leftarrow}'
-                printf '%s\n' '\renewcommand{\iff}{\Leftrightarrow}'
-                printf '\\definecolor{fg}{HTML}{%s}\n' "$tex_color"
-                printf '%s\n' '\begin{document}'
-                printf '%s\n' '\color{fg}'
-                printf '%s\n' "$task_content"
-                printf '%s\n' '\end{document}'
-            } > "$tex_file"
+                prefix = f"{bg} {ptr} {C_MUTED}{num} {icon} {star} "
 
-            TEXINPUTS="${preamble_dir:+${preamble_dir}:}${TEXINPUTS:-}" \
-                "$TEX_ENGINE" -interaction=nonstopmode -halt-on-error -output-directory="$CACHE_DIR" "$tex_file" >/dev/null 2>&1
+                img_path, err = (
+                    self.img_cache.get(t["start"], (None, ""))
+                    if (t["is_latex"] and kitty_ok and self.modal is None)
+                    else (None, "")
+                )
 
-            if [ -f "$CACHE_DIR/$hash.pdf" ]; then
-                pdftocairo -png -transp -r "$DPI" -singlefile "$CACHE_DIR/$hash.pdf" "$CACHE_DIR/$hash" >/dev/null 2>&1
-            fi
+                if img_path:
+                    right_tag = f"{d_badge} " if d_badge else ""
+                    if right_tag:
+                        pad_r = max(1, inner_w - 11 - d_len - 1)
+                        line0 = f"{prefix}{' ' * pad_r}{right_tag}{RESET}"
+                    else:
+                        line0 = pad_ansi(prefix, inner_w) + RESET if is_sel else prefix + RESET
+                    lines.append(line0)
+                    for _ in range(h_item - 1):
+                        lines.append(f"{bg}{' ' * inner_w}{RESET}" if is_sel else "")
 
-            if [ ! -s "$img_path" ] && [ -f "$CACHE_DIR/$hash.log" ]; then
-                cp -f "$CACHE_DIR/$hash.log" "$CACHE_DIR/last_error.log"
-            fi
-            rm -f "$CACHE_DIR/$hash.aux" "$CACHE_DIR/$hash.log" "$CACHE_DIR/$hash.pdf" "$CACHE_DIR/$hash.tex"
-        fi
+                    screen_row = box_y + 1 + cur_inner_row
+                    pending_imgs.append((screen_row, 12, img_path))
+                elif t["is_latex"] and err and self.modal is None:
+                    err_txt = trunc(f"󰅚 Error LaTeX: {err}", max(10, inner_w - 13))
+                    line0 = f"{prefix}{C_RED}{err_txt}{RESET}"
+                    lines.append(pad_ansi(line0, inner_w) if is_sel else line0)
+                else:
+                    max_txt = max(8, inner_w - 13 - (d_len + 2 if d_badge else 0))
+                    txt = trunc(t["text"], max_txt)
+                    if d_badge:
+                        body = f"{prefix}{style}{txt}{RESET}{bg}"
+                        pad_sp = max(2, inner_w - vis_len(body) - d_len - 1)
+                        line0 = f"{body}{' ' * pad_sp}{d_badge} {RESET}"
+                    else:
+                        line0 = f"{prefix}{style}{txt}{RESET}"
+                    lines.append(pad_ansi(line0, inner_w) if is_sel else line0)
 
-        if [ -s "$img_path" ]; then
-            get_png_size "$img_path"
-            img_rows=$(( (img_h + cell_h - 1) / cell_h ))
-            (( img_rows < 1 )) && img_rows=1
+                cur_inner_row += h_item
+                if cur_inner_row < inner_h:
+                    lines.append("")
+                    cur_inner_row += 1
 
-            # 1. Imprime la cabecera de la tarea (con espacios finales para que no se corte el icono)
-            printf '%b│  %b%s  %b  \n' "$C_BORDER" "$C_MUTED" "$num" "$box"
-            # 2. Imprime el resto de filas del borde izquierdo que cubrirá la imagen
-            for (( r=2; r<=img_rows; r++ )); do
-                printf '%b│%b\n' "$C_BORDER" "$C_RESET"
-            done
+        # Título y contador del recuadro
+        if self.view == "today":
+            done_c = sum(1 for t in shown if t["status"] == "done")
+            box_title = f" Hoy e Importantes ({self.todo_file.name})"
+            box_badge = f"{done_c}/{len(shown)}"
+            b_col = C_BLUE
+        else:
+            box_title = f" Todas las Pendientes ({self.todo_file.name})"
+            box_badge = f"{len(shown)} pend."
+            b_col = C_PURPLE
 
-            # 3. Sube al inicio de la tarea, se coloca en columna 11 y dibuja el PNG sin mover el cursor
-            b64_path=$(printf '%s' "$img_path" | base64 | tr -d '\n')
-            printf '\033[%dA\033[11G' "$img_rows"
-            printf '\033_Ga=T,f=100,t=f,C=1,q=2;%s\033\\' "$b64_path"
-            # 4. Regresa al final del bloque
-            printf '\033[%dB\r' "$img_rows"
-        else
-            err_line=$(grep -m1 '^!' "$CACHE_DIR/last_error.log" 2>/dev/null || true)
-            echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${C_RED}󰅚 Error LaTeX${C_RESET}"
-            [ -n "$err_line" ] && echo -e "${C_BORDER}│         ${C_RED}${err_line}${C_RESET}"
-            echo -e "${C_BORDER}│         ${C_MUTED}Log completo: $CACHE_DIR/last_error.log${C_RESET}"
-        fi
-    else
-        first_line=1
-        while IFS= read -r text_line; do
-            if [ "$first_line" -eq 1 ]; then
-                echo -e "${C_BORDER}│  ${C_MUTED}${num}  ${box}  ${text_style}${text_line}${C_RESET}"
-                first_line=0
-            else
-                echo -e "${C_BORDER}│         ${text_style}${text_line}${C_RESET}"
-            fi
-        done <<< "$task_content"
-    fi
+        draw_box(
+            buf, 1, box_y, box_w, box_h,
+            title=box_title,
+            badge=box_badge,
+            border_col=b_col,
+            title_col=b_col,
+            lines=lines,
+        )
 
-    echo -e "${C_BORDER}│${C_RESET}"
-done
+        # Pie de página con atajos
+        keys = (
+            f" {C_BLUE}j/k{C_MUTED} mover  "
+            f"{C_BLUE}1/2/Tab{C_MUTED} vista  "
+            f"{C_BLUE}x{C_MUTED} hecha  "
+            f"{C_YELLOW}!{C_MUTED} imp  "
+            f"{C_BLUE}a{C_MUTED} +tarea  "
+            f"{C_BLUE}d{C_MUTED} borrar  "
+            f"{C_PURPLE}c{C_MUTED} calendario  "
+            f"{C_BLUE}v{C_MUTED} nvim  "
+            f"{C_BLUE}?{C_MUTED} ayuda  "
+            f"{C_BLUE}q{C_MUTED} salir{RESET}"
+        )
+        foot = f" {self.status_msg}" if self.status_msg else keys
+        buf.append(move(rows, 1) + pad_ansi(foot, cols))
 
-echo -e "${C_BORDER}╰${footer}╯${C_RESET}\n"
+        # Emitir imágenes LaTeX (solo cuando no hay modal encima)
+        if self.modal is None:
+            for s_row, s_col, img_p in pending_imgs:
+                buf.append(move(s_row, s_col) + kitty_draw_image(img_p, avail_cols, cell_w, cell_h))
+        else:
+            self.render_modal(buf, cols, rows)
+
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+
+    def render_modal(self, buf, cols: int, rows: int):
+        m = self.modal
+        if m["type"] == "help":
+            w = min(64, cols - 4)
+            h_lines = [
+                "",
+                f" {C_PURPLE}{BOLD}Vistas y navegación (Neovim){RESET}",
+                f"  {C_BLUE}1 / 2 / Tab{C_TEXT}     Cambiar: Hoy e Importantes ↔ Todas Pendientes",
+                f"  {C_BLUE}j / k / g / G{C_TEXT}   Subir, bajar, ir al inicio o al final",
+                f"  {C_PURPLE}c{C_TEXT}               Abrir cal-to-do (calendario y horario)",
+                f"  {C_BLUE}v{C_TEXT}               Editar {self.todo_file.name} en Neovim",
+                "",
+                f" {C_PURPLE}{BOLD}Acciones sobre tareas{RESET}",
+                f"  {C_BLUE}x / Espacio{C_TEXT}     Marcar como hecha o pendiente (\\task ↔ \\done)",
+                f"  {C_YELLOW}! / i{C_TEXT}           Marcar o quitar importante (\\task!)",
+                f"  {C_BLUE}a{C_TEXT}               Agregar nueva tarea (con LaTeX, fecha e imp.)",
+                f"  {C_BLUE}d{C_TEXT}               Borrar tarea seleccionada",
+                "",
+                f" {C_MUTED}Sintaxis en .todo.tex: \\task! Texto @YYYY-MM-DD{RESET}",
+                f" {C_MUTED}Pulsa Esc / q / ? para cerrar.{RESET}",
+            ]
+            h = min(len(h_lines) + 2, rows - 2)
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            draw_box(
+                buf, x, y, w, h,
+                title="󰋖 Atajos de teclado",
+                badge="?",
+                border_col=C_PURPLE,
+                lines=h_lines[: h - 2],
+                bg=BG_MODAL,
+            )
+            return
+
+        if m["type"] == "confirm":
+            w = min(54, cols - 4)
+            h = 5
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            c_lines = [
+                f" {C_TEXT}{trunc(m['prompt'], w - 4)}{RESET}",
+                "",
+                f" {C_RED}[s/Enter]{C_MUTED} Sí, borrar    {C_BLUE}[n/Esc]{C_MUTED} Cancelar{RESET}",
+            ]
+            draw_box(
+                buf, x, y, w, h,
+                title="󰆴 Confirmar",
+                border_col=C_RED,
+                title_col=C_RED,
+                lines=c_lines,
+                bg=BG_MODAL,
+            )
+            return
+
+        if m["type"] == "form":
+            w = min(62, cols - 4)
+            f_lines = [""]
+            for i, fld in enumerate(m["fields"]):
+                active = i == m["focus"]
+                lbl_col = C_BLUE if active else C_MUTED
+                f_lines.append(f" {lbl_col}{BOLD}{fld['label']}{RESET}")
+                val = fld["value"]
+                max_v = w - 8
+                if active:
+                    cur = m["cursor"]
+                    start = max(0, cur - max_v + 2)
+                    vis = val[start : start + max_v - 1]
+                    rel = cur - start
+                    before = vis[:rel]
+                    ch = vis[rel] if rel < len(vis) else " "
+                    after = vis[rel + 1 :] if rel < len(vis) else ""
+                    box_txt = f"{BG_SEL}{C_TEXT} {before}\033[7m{ch}\033[27m{after}"
+                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}{BG_MODAL}")
+                else:
+                    f_lines.append(f" {C_MUTED} {trunc(val, max_v) or '—'}{RESET}")
+                f_lines.append("")
+
+            f_lines.append(
+                f" {C_BLUE}Tab/↓{C_MUTED} siguiente  {C_GREEN}Enter{C_MUTED} guardar  {C_RED}Esc{C_MUTED} cancelar{RESET}"
+            )
+            h = len(f_lines) + 2
+            x = max(1, (cols - w) // 2 + 1)
+            y = max(1, (rows - h) // 2 + 1)
+            draw_box(
+                buf, x, y, w, h,
+                title=m["title"],
+                border_col=C_BLUE,
+                lines=f_lines,
+                bg=BG_MODAL,
+            )
+
+    def run(self):
+        signal.signal(signal.SIGWINCH, on_resize)
+        fd = sys.stdin.fileno()
+        old_tty = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            sys.stdout.write("\033[?1049h\033[?25l")
+            sys.stdout.flush()
+            while True:
+                self.render()
+                key = read_key(fd)
+                if not self.handle_key(key, fd, old_tty):
+                    break
+        finally:
+            sys.stdout.write(kitty_clear_images() + "\033[?25h\033[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+
+
+def main():
+    args = sys.argv[1:]
+    static_mode = False
+    start_view = "today"
+    todo_file = DEFAULT_TODO_FILE
+
+    for arg in args:
+        if arg in ("-p", "--print", "--static"):
+            static_mode = True
+        elif arg in ("all", "--all", "-a"):
+            start_view = "all"
+        elif arg in ("today", "--today"):
+            start_view = "today"
+        elif not arg.startswith("-"):
+            todo_file = Path(arg).expanduser()
+
+    if static_mode:
+        print_static(todo_file, view=start_view)
+    else:
+        TodoTUI(todo_file, start_view=start_view).run()
+
+
+if __name__ == "__main__":
+    main()
