@@ -290,4 +290,20 @@ return {
   },
   -- FIN DE TELESCOPE --
 
+  -- LEAN --
+  {
+  "Julian/lean.nvim",
+  event = { "BufReadPre *.lean", "BufNewFile *.lean" },
+  dependencies = {
+    "neovim/nvim-lspconfig",
+    "nvim-lua/plenary.nvim",
+    -- Opcional, pero recomendado para autocompletado y navegación:
+    "hrsh7th/nvim-cmp",
+    "nvim-telescope/telescope.nvim",
+  },
+  opts = {
+    mappings = true, -- habilita atajos con <LocalLeader> (ej. <LocalLeader>i para el Infoview)
+  },
+  -- FIN DE LEAN --
+}
 }

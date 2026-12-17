@@ -19,6 +19,7 @@ echo "[*] Instalando herramientas globales (NPM/Cargo)..."
 sudo npm install -g pyright
 cargo install texlab
 cargo install starship
+curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh
 sudo Rscript -e 'install.packages("languageserver", repos="https://cloud.r-project.org/")'
 
 # --- Git config global ---
