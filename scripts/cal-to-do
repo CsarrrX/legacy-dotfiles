@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """
-cal-to-do — Calendario + Horario fijo + Agenda por horas vinculado a ~/.todo.tex
-Estilo Tokyo Night con navegación tipo Neovim. Sin dependencias externas.
+cal-to-do — Calendario + Horario fijo + Agenda por horas + Hábitos (GitHub heatmap)
+Vinculado a ~/.todo.tex. Estilo Tokyo Night con navegación tipo Neovim. Sin dependencias externas.
+
+Uso:
+  cal-to-do                  -> Abre TUI en vista Mensual
+  cal-to-do -b / habits      -> Abre TUI directo en vista de Hábitos
+  cal-to-do -w / week        -> Abre TUI en vista Semanal
+  cal-to-do -d / day         -> Abre TUI en vista Diaria
+  cal-to-do -p / --print     -> Imprime resumen estático de hábitos de hoy (ideal .zshrc)
+  cal-to-do /ruta/file.tex   -> Usa un archivo .tex específico
+  cal-to-do -h / --help      -> Muestra ayuda por línea de comandos
 """
 
 import calendar
@@ -21,14 +30,15 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # --- Rutas ---
-TODO_FILE = (
-    Path(sys.argv[1]).expanduser()
-    if len(sys.argv) > 1
-    else Path.home() / ".todo.tex"
-)
+DEFAULT_TODO_FILE = Path.home() / ".todo.tex"
+TODO_FILE = DEFAULT_TODO_FILE
 CONFIG_DIR = Path.home() / ".config" / "to-do-latex"
 EVENTS_FILE = CONFIG_DIR / "events.json"
 SCHEDULE_FILE = CONFIG_DIR / "horario.json"
+HABITS_FILE = CONFIG_DIR / "habits.json"
+
+MAX_STATIC_WIDTH = 84
+MIN_STATIC_WIDTH = 56
 
 # --- Paleta Tokyo Night ---
 RESET = "\033[0m"
@@ -46,15 +56,26 @@ C_YELLOW = "\033[38;2;224;175;104m"    # #e0af68
 C_RED = "\033[38;2;247;118;142m"       # #f7768e
 C_TEXT = "\033[38;2;192;202;245m"      # #c0caf5
 
+# Escala GitHub commits en tonos Tokyo Night
+C_GH_0 = "\033[38;2;59;66;97m"         # #3b4261 (0%)
+C_GH_1 = "\033[38;2;53;94;71m"         # #355e47 (bajo)
+C_GH_2 = "\033[38;2;74;133;82m"        # #4a8552 (medio)
+C_GH_3 = "\033[38;2;115;174;92m"       # #73ae5c (alto)
+C_GH_4 = "\033[38;2;158;206;106m"      # #9ece6a (100%)
+C_GH_FUTURE = "\033[38;2;41;46;66m"    # #292e42 (días futuros)
+
 BG_SEL = "\033[48;2;40;52;87m"         # #283457
 BG_TODAY = "\033[48;2;36;40;59m"       # #24283b
 BG_MODAL = "\033[48;2;26;27;38m"       # #1a1b26
+BG_CURSOR = "\033[48;2;122;162;247m"   # #7aa2f7
+FG_DARK = "\033[38;2;26;27;38m"        # #1a1b26
 
 MESES = [
     "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
     "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
 ]
 DIAS_CORTOS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+DIAS_INICIAL = ["L", "M", "X", "J", "V", "S", "D"]
 DIAS_LARGOS = [
     "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"
 ]
@@ -110,6 +131,35 @@ def trunc(s: str, max_w: int) -> str:
     return "".join(out)
 
 
+def trunc_ansi(s: str, max_w: int) -> str:
+    """Trunca texto con códigos ANSI respetando su ancho visual."""
+    if max_w <= 0:
+        return ""
+    if vis_len(s) <= max_w:
+        return s
+    out = []
+    w = 0
+    i = 0
+    n = len(s)
+    target = max(0, max_w - 1)
+    while i < n:
+        if s[i] == "\033":
+            m = ANSI_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        cw = char_width(s[i])
+        if w + cw > target:
+            out.append("…")
+            out.append(RESET)
+            break
+        out.append(s[i])
+        w += cw
+        i += 1
+    return "".join(out)
+
+
 def pad_ansi(s: str, width: int) -> str:
     v = vis_len(s)
     if v < width:
@@ -123,6 +173,12 @@ def add_months(d: date, delta: int) -> date:
     m = m % 12 + 1
     last_day = calendar.monthrange(y, m)[1]
     return date(y, m, min(d.day, last_day))
+
+
+def add_years(d: date, delta: int) -> date:
+    y = max(1970, min(9999, d.year + delta))
+    last_day = calendar.monthrange(y, d.month)[1]
+    return date(y, d.month, min(d.day, last_day))
 
 
 def parse_date_str(s: str):
@@ -174,6 +230,7 @@ def normalize_weekday(val) -> int | None:
 # --- Manejo de ~/.todo.tex ---
 def load_todos():
     if not TODO_FILE.exists():
+        TODO_FILE.parent.mkdir(parents=True, exist_ok=True)
         TODO_FILE.write_text(
             "\\task Ejemplo de tarea para hoy.\n",
             encoding="utf-8",
@@ -301,6 +358,148 @@ def save_events(events):
     )
 
 
+# --- Manejo de hábitos diarios (habits.json) ---
+def ensure_habits_file():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not HABITS_FILE.exists():
+        HABITS_FILE.write_text("[]\n", encoding="utf-8")
+
+
+def load_habits():
+    ensure_habits_file()
+    try:
+        raw = json.loads(HABITS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        cleaned = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            done_dates = sorted({
+                str(d).strip()
+                for d in item.get("done", [])
+                if parse_date_str(str(d)) is not None
+            })
+            cleaned.append({
+                "id": str(item.get("id") or uuid.uuid4().hex[:8]),
+                "title": title,
+                "created": str(item.get("created") or date.today().isoformat()),
+                "done": done_dates,
+            })
+        return cleaned
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save_habits(habits):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    HABITS_FILE.write_text(
+        json.dumps(habits, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def habit_current_streak(habit: dict, ref_date: date | None = None) -> int:
+    """Racha activa hasta ref_date (si hoy aún no se marca, cuenta desde ayer)."""
+    ref = ref_date or date.today()
+    done_set = set(habit.get("done", []))
+    cur = ref
+    if cur.isoformat() not in done_set:
+        cur = ref - timedelta(days=1)
+        if cur.isoformat() not in done_set:
+            return 0
+    streak = 0
+    while cur.isoformat() in done_set:
+        streak += 1
+        cur -= timedelta(days=1)
+    return streak
+
+
+def habit_best_streak(habit: dict) -> int:
+    dates = sorted(
+        d for d in (parse_date_str(s) for s in habit.get("done", []))
+        if d is not None
+    )
+    if not dates:
+        return 0
+    best = cur = 1
+    for i in range(1, len(dates)):
+        if (dates[i] - dates[i - 1]).days == 1:
+            cur += 1
+            if cur > best:
+                best = cur
+        elif dates[i] != dates[i - 1]:
+            cur = 1
+    return best
+
+
+def habit_year_count(habit: dict, year: int) -> int:
+    prefix = f"{year:04d}-"
+    return sum(1 for d in habit.get("done", []) if d.startswith(prefix))
+
+
+def print_static_habits():
+    """Imprime resumen compacto de hábitos de hoy (ideal para .zshrc debajo de to-do -p)."""
+    habits = load_habits()
+    today = date.today()
+    today_iso = today.isoformat()
+    term_cols = shutil.get_terminal_size((MAX_STATIC_WIDTH, 24)).columns
+    width = max(MIN_STATIC_WIDTH, min(MAX_STATIC_WIDTH, term_cols - 4))
+
+    done_today = sum(1 for h in habits if today_iso in h["done"])
+    title = f"󰑐 Hábitos · {DIAS_CORTOS[today.weekday()]} {today.day:02d} {MESES[today.month][:3]}"
+    badge = f"{done_today}/{len(habits)}"
+    fill_len = max(1, width - vis_len(title) - len(badge) - 6)
+    fill = "─" * fill_len
+    footer = "─" * width
+
+    print(f"{C_BORDER}╭─ {C_GREEN}{title} {C_BORDER}{fill} {C_PURPLE}{badge} {C_BORDER}─╮{RESET}")
+    print(f"{C_BORDER}│{RESET}")
+
+    if not habits:
+        print(f"{C_BORDER}│  {C_MUTED}Sin hábitos aún. Abre {C_BLUE}cal-to-do -b{C_MUTED} y pulsa {C_BLUE}a{C_MUTED} para crear uno.{RESET}")
+        print(f"{C_BORDER}│{RESET}")
+    else:
+        last7 = [today - timedelta(days=i) for i in range(6, -1, -1)]
+        hdr_days = " ".join(
+            f"{C_CYAN}{BOLD}{DIAS_INICIAL[d.weekday()]}{RESET}" if i == 6 else f"{C_MUTED}{DIAS_INICIAL[d.weekday()]}{RESET}"
+            for i, d in enumerate(last7)
+        )
+        right_w = 22  # 13 strip + 2 + 5 streak + 2
+        title_w = max(10, width - 9 - right_w)
+        print(f"{C_BORDER}│       {C_MUTED}{pad_ansi('Hábito', title_w)}  {hdr_days}  {'Racha':>5}{RESET}")
+
+        for h in habits:
+            done_set = set(h["done"])
+            is_done = today_iso in done_set
+            box = f"{C_GREEN}󰄲{RESET}" if is_done else f"{C_BLUE}󰄱{RESET}"
+            style = C_TEXT if is_done else C_TEXT
+            name = pad_ansi(f"{style}{trunc(h['title'], title_w)}{RESET}", title_w)
+            strip = " ".join(
+                f"{C_GREEN}■{RESET}" if d.isoformat() in done_set else f"{C_GH_0}▪{RESET}"
+                for d in last7
+            )
+            st = habit_current_streak(h, today)
+            st_col = C_YELLOW if is_done else (C_MUTED if st > 0 else C_GH_0)
+            st_txt = f"{st_col}󰈸{st:3d}d{RESET}" if st > 0 else f"{C_MUTED}    —{RESET}"
+            print(f"{C_BORDER}│   {box}   {name}  {strip}  {st_txt}")
+
+        # Resumen anual
+        prefix = f"{today.year:04d}-"
+        active_days = set()
+        for h in habits:
+            for d_str in h["done"]:
+                if d_str.startswith(prefix):
+                    active_days.add(d_str)
+        print(f"{C_BORDER}│{RESET}")
+        print(f"{C_BORDER}│  {C_MUTED}Año {today.year}: {C_GREEN}{len(active_days)}{C_MUTED} días activos · {C_BLUE}cal-to-do -b{C_MUTED} para mapa anual{RESET}")
+
+    print(f"{C_BORDER}╰{footer}╯{RESET}\n")
+
+
 # --- Manejo de horario fijo (horario.json) ---
 def ensure_schedule_file():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -389,6 +588,25 @@ def load_schedule():
         "excepciones": exc_ranges,
         "clases": clases,
     }
+
+
+def print_cli_help():
+    print(
+        f"{C_BLUE}{BOLD}cal-to-do{RESET} — Calendario, Horario fijo, Tareas y Hábitos (GitHub heatmap)\n\n"
+        f"{C_PURPLE}{BOLD}Uso y flags:{RESET}\n"
+        f"  {C_CYAN}cal-to-do{RESET}                    Abre la TUI en vista Mensual (~/.todo.tex)\n"
+        f"  {C_CYAN}cal-to-do -b{RESET} | {C_CYAN}habits{RESET}       Abre directo en la vista de Hábitos (--habits)\n"
+        f"  {C_CYAN}cal-to-do -w{RESET} | {C_CYAN}week{RESET}         Abre directo en la vista Semanal (--week)\n"
+        f"  {C_CYAN}cal-to-do -d{RESET} | {C_CYAN}day{RESET}          Abre directo en la vista Diaria (--day)\n"
+        f"  {C_CYAN}cal-to-do -p{RESET} | {C_CYAN}--print{RESET}      Imprime hábitos de hoy estáticos (ideal .zshrc)\n"
+        f"  {C_CYAN}cal-to-do /ruta/file.tex{RESET}    Usa otro archivo .tex en lugar de ~/.todo.tex\n"
+        f"  {C_CYAN}cal-to-do -h{RESET} | {C_CYAN}--help{RESET}       Muestra esta ayuda\n\n"
+        f"{C_PURPLE}{BOLD}Archivos locales:{RESET}\n"
+        f"  {C_MUTED}Tareas:   ~/.todo.tex (o la ruta pasada por parámetro){RESET}\n"
+        f"  {C_MUTED}Eventos:  {EVENTS_FILE}{RESET}\n"
+        f"  {C_MUTED}Horario:  {SCHEDULE_FILE}{RESET}\n"
+        f"  {C_MUTED}Hábitos:  {HABITS_FILE}{RESET}\n"
+    )
 
 
 # --- Lectura de teclado en modo raw ---
@@ -481,6 +699,9 @@ def draw_box(
 
     for i in range(h - 2):
         content = lines[i] if i < len(lines) else ""
+        content = trunc_ansi(content, inner)
+        if bg:
+            content = content.replace(RESET, RESET + bg)
         row_str = (
             f"{bg}{border_col}│{RESET}{bg}"
             f"{pad_ansi(content, inner)}"
@@ -493,8 +714,8 @@ def draw_box(
 
 # --- Aplicación principal ---
 class CalTodoApp:
-    def __init__(self):
-        self.view = "month"
+    def __init__(self, start_view: str = "month"):
+        self.view = start_view if start_view in ("month", "week", "day", "habits") else "month"
         self.prev_view = "month"
         self.sel_date = date.today()
         self.day_pane = "hours"
@@ -502,17 +723,29 @@ class CalTodoApp:
         self.hour_scroll = max(0, self.hour_idx - 4)
         self.task_idx = 0
         self.task_scroll = 0
+        self.habit_idx = 0
+        self.habit_scroll = 0
+        self.habit_map_mode = "all"  # "all" (todos) | "single" (hábito seleccionado)
         self.status_msg = ""
         self.modal = None
         self.tasks = []
         self.events = []
         self.schedule = {}
+        self.habits = []
         self.reload_data()
+        if self.view == "day":
+            self.enter_day_view()
 
     def reload_data(self):
         _, self.tasks = load_todos()
         self.events = load_events()
         self.schedule = load_schedule()
+        self.habits = load_habits()
+        if self.habits:
+            self.habit_idx = max(0, min(self.habit_idx, len(self.habits) - 1))
+        else:
+            self.habit_idx = 0
+            self.habit_scroll = 0
 
     def tasks_for_date(self, d: date):
         today = date.today()
@@ -520,7 +753,6 @@ class CalTodoApp:
             t for t in self.tasks
             if t["due_date"] == d or (t["due_date"] is None and d == today)
         ]
-        # Importantes pendientes primero
         res.sort(key=lambda t: (t["status"] == "done", not t["important"]))
         return res
 
@@ -597,7 +829,8 @@ class CalTodoApp:
         return rows
 
     def enter_day_view(self):
-        self.prev_view = self.view
+        if self.view in ("month", "week"):
+            self.prev_view = self.view
         self.view = "day"
         self.day_pane = "hours"
         self.task_idx = 0
@@ -616,6 +849,24 @@ class CalTodoApp:
             (i for i, r in enumerate(rows) if r["hour"] == target_h), 0
         )
         self.hour_scroll = max(0, self.hour_idx - 4)
+
+    # --- Acciones sobre hábitos ---
+    def toggle_habit_on_date(self, habit: dict, d: date):
+        iso = d.isoformat()
+        done_set = set(habit.get("done", []))
+        if iso in done_set:
+            done_set.remove(iso)
+            state_msg = f"{C_MUTED}Desmarcado «{trunc(habit['title'], 28)}» ({d.strftime('%d/%m')}).{RESET}"
+        else:
+            done_set.add(iso)
+            state_msg = f"{C_GREEN}✓ Completado «{trunc(habit['title'], 28)}» ({d.strftime('%d/%m')}).{RESET}"
+        habit["done"] = sorted(done_set)
+        save_habits(self.habits)
+        self.status_msg = state_msg
+
+    def habits_done_count_on(self, d: date) -> int:
+        iso = d.isoformat()
+        return sum(1 for h in self.habits if iso in h["done"])
 
     # --- Apertura de modales ---
     def open_event_modal(self, default_hour="09:00", editing=None):
@@ -653,6 +904,20 @@ class CalTodoApp:
             "cursor": 0,
         }
 
+    def open_habit_modal(self, editing=None):
+        val = editing["title"] if editing else ""
+        self.modal = {
+            "type": "form",
+            "action": "edit_habit" if editing else "add_habit",
+            "title": "󰑐 Renombrar hábito" if editing else "󰑐 Nuevo hábito diario",
+            "habit_id": editing["id"] if editing else None,
+            "fields": [
+                {"label": "Nombre del hábito (ej. Leer 20 min, Ejercicio)", "value": val},
+            ],
+            "focus": 0,
+            "cursor": len(val),
+        }
+
     def open_confirm_modal(self, prompt: str, on_confirm):
         self.modal = {
             "type": "confirm",
@@ -661,7 +926,7 @@ class CalTodoApp:
         }
 
     def open_help_modal(self):
-        self.modal = {"type": "help"}
+        self.modal = {"type": "help", "scroll": 0}
 
     # --- Manejo de teclas en modales ---
     def handle_modal_key(self, key: str):
@@ -669,6 +934,14 @@ class CalTodoApp:
         if m["type"] == "help":
             if key in ("ESC", "q", "?", "ENTER", " "):
                 self.modal = None
+            elif key in ("j", "DOWN"):
+                m["scroll"] = m.get("scroll", 0) + 1
+            elif key in ("k", "UP"):
+                m["scroll"] = max(0, m.get("scroll", 0) - 1)
+            elif key == "g":
+                m["scroll"] = 0
+            elif key == "G":
+                m["scroll"] = 999
             return
 
         if m["type"] == "confirm":
@@ -793,6 +1066,35 @@ class CalTodoApp:
             self.status_msg = f"{C_GREEN}Tarea agregada a {TODO_FILE.name}{RESET}"
             self.modal = None
 
+        elif action == "add_habit":
+            title = m["fields"][0]["value"].strip()
+            if not title:
+                self.status_msg = f"{C_RED}El nombre del hábito no puede estar vacío.{RESET}"
+                return
+            self.habits.append({
+                "id": uuid.uuid4().hex[:8],
+                "title": title,
+                "created": date.today().isoformat(),
+                "done": [],
+            })
+            save_habits(self.habits)
+            self.habit_idx = len(self.habits) - 1
+            self.status_msg = f"{C_GREEN}Hábito «{trunc(title, 28)}» agregado.{RESET}"
+            self.modal = None
+
+        elif action == "edit_habit":
+            title = m["fields"][0]["value"].strip()
+            if not title:
+                self.status_msg = f"{C_RED}El nombre del hábito no puede estar vacío.{RESET}"
+                return
+            for h in self.habits:
+                if h["id"] == m["habit_id"]:
+                    h["title"] = title
+                    break
+            save_habits(self.habits)
+            self.status_msg = f"{C_GREEN}Hábito actualizado.{RESET}"
+            self.modal = None
+
     # --- Ejecutar herramienta externa (Neovim / to-do) ---
     def run_external(self, fd, old_tty, cmd: list[str], msg: str):
         sys.stdout.write("\033[?25h\033[?1049l")
@@ -810,6 +1112,8 @@ class CalTodoApp:
     def open_in_nvim(self, fd, old_tty, target: Path):
         if target == SCHEDULE_FILE:
             ensure_schedule_file()
+        elif target == HABITS_FILE:
+            ensure_habits_file()
         editor = shutil.which("nvim") or "/usr/local/bin/nvim"
         if not Path(editor).exists():
             editor = os.environ.get("EDITOR", "nvim")
@@ -826,7 +1130,7 @@ class CalTodoApp:
         if not Path(todo_bin).exists():
             self.status_msg = f"{C_RED}No se encontró el script 'to-do' en tu PATH.{RESET}"
             return
-        cmd = [todo_bin] + ([str(TODO_FILE)] if len(sys.argv) > 1 else [])
+        cmd = [todo_bin] + ([str(TODO_FILE)] if TODO_FILE != DEFAULT_TODO_FILE else [])
         self.run_external(fd, old_tty, cmd, f"{C_BLUE}Sincronizado con {TODO_FILE.name}{RESET}")
 
     # --- Manejo de teclas principal ---
@@ -845,9 +1149,6 @@ class CalTodoApp:
         if key == "?":
             self.open_help_modal()
             return True
-        if key == "v":
-            self.open_in_nvim(fd, old_tty, TODO_FILE)
-            return True
         if key == "r":
             self.open_in_nvim(fd, old_tty, SCHEDULE_FILE)
             return True
@@ -864,6 +1165,71 @@ class CalTodoApp:
             return True
         if key == "w":
             self.view = "week"
+            return True
+        if key == "b":
+            self.view = "habits"
+            return True
+
+        # --- Vista de Hábitos (GitHub heatmap + lista diaria) ---
+        if self.view == "habits":
+            if key == "q":
+                return False
+            if key == "v":
+                self.open_in_nvim(fd, old_tty, HABITS_FILE)
+                return True
+            if key in ("j", "DOWN") and self.habits:
+                self.habit_idx = min(len(self.habits) - 1, self.habit_idx + 1)
+            elif key in ("k", "UP") and self.habits:
+                self.habit_idx = max(0, self.habit_idx - 1)
+            elif key == "g":
+                self.habit_idx = 0
+            elif key == "G" and self.habits:
+                self.habit_idx = len(self.habits) - 1
+            elif key in ("h", "LEFT"):
+                self.sel_date -= timedelta(days=1)
+            elif key in ("l", "RIGHT"):
+                self.sel_date += timedelta(days=1)
+            elif key == "H":
+                self.sel_date -= timedelta(days=7)
+            elif key == "L":
+                self.sel_date += timedelta(days=7)
+            elif key in ("<", "["):
+                self.sel_date = add_years(self.sel_date, -1)
+            elif key in (">", "]"):
+                self.sel_date = add_years(self.sel_date, 1)
+            elif key == "TAB":
+                self.habit_map_mode = "single" if self.habit_map_mode == "all" else "all"
+            elif key in (" ", "x", "ENTER") and self.habits:
+                self.toggle_habit_on_date(self.habits[self.habit_idx], self.sel_date)
+            elif key in ("a", "+"):
+                self.open_habit_modal()
+            elif key in ("e", "c") and self.habits:
+                self.open_habit_modal(editing=self.habits[self.habit_idx])
+            elif key == "J" and self.habits and self.habit_idx < len(self.habits) - 1:
+                i = self.habit_idx
+                self.habits[i], self.habits[i + 1] = self.habits[i + 1], self.habits[i]
+                self.habit_idx += 1
+                save_habits(self.habits)
+            elif key == "K" and self.habits and self.habit_idx > 0:
+                i = self.habit_idx
+                self.habits[i], self.habits[i - 1] = self.habits[i - 1], self.habits[i]
+                self.habit_idx -= 1
+                save_habits(self.habits)
+            elif key == "d" and self.habits:
+                h_obj = self.habits[self.habit_idx]
+                def _del_h(hid=h_obj["id"]):
+                    self.habits = [x for x in self.habits if x["id"] != hid]
+                    save_habits(self.habits)
+                    self.habit_idx = max(0, min(self.habit_idx, len(self.habits) - 1))
+                    self.status_msg = f"{C_YELLOW}Hábito eliminado.{RESET}"
+                self.open_confirm_modal(
+                    f"¿Borrar hábito «{trunc(h_obj['title'], 28)}»?", _del_h
+                )
+            return True
+
+        # Teclas compartidas en Mes / Semana / Día
+        if key == "v":
+            self.open_in_nvim(fd, old_tty, TODO_FILE)
             return True
         if key == "a":
             self.open_task_modal(undated=False)
@@ -1017,14 +1383,23 @@ class CalTodoApp:
             return
 
         today = date.today()
-        tab_m = f"{BG_SEL}{C_BLUE}{BOLD} [m] Mes {RESET}" if self.view == "month" else f"{C_MUTED} [m] Mes {RESET}"
-        tab_w = f"{BG_SEL}{C_BLUE}{BOLD} [w] Semana {RESET}" if self.view == "week" else f"{C_MUTED} [w] Semana {RESET}"
-        tab_d = f"{BG_SEL}{C_PURPLE}{BOLD} [Enter] Día {RESET}" if self.view == "day" else f"{C_MUTED} [Enter] Día {RESET}"
-        today_str = f"{C_MUTED}Hoy: {C_TEXT}{DIAS_CORTOS[today.weekday()]} {today.day:02d} {MESES[today.month][:3]} {today.year}{RESET}"
+        compact_top = cols < 82
+        if compact_top:
+            tab_m = f"{BG_SEL}{C_BLUE}{BOLD} [m]Mes {RESET}" if self.view == "month" else f"{C_MUTED} [m]Mes {RESET}"
+            tab_w = f"{BG_SEL}{C_BLUE}{BOLD} [w]Sem {RESET}" if self.view == "week" else f"{C_MUTED} [w]Sem {RESET}"
+            tab_d = f"{BG_SEL}{C_PURPLE}{BOLD} [⏎]Día {RESET}" if self.view == "day" else f"{C_MUTED} [⏎]Día {RESET}"
+            tab_b = f"{BG_SEL}{C_GREEN}{BOLD} [b]Háb {RESET}" if self.view == "habits" else f"{C_MUTED} [b]Háb {RESET}"
+            today_str = f"{C_TEXT}{today.day:02d} {MESES[today.month][:3]} {today.year}{RESET}"
+        else:
+            tab_m = f"{BG_SEL}{C_BLUE}{BOLD} [m] Mes {RESET}" if self.view == "month" else f"{C_MUTED} [m] Mes {RESET}"
+            tab_w = f"{BG_SEL}{C_BLUE}{BOLD} [w] Semana {RESET}" if self.view == "week" else f"{C_MUTED} [w] Semana {RESET}"
+            tab_d = f"{BG_SEL}{C_PURPLE}{BOLD} [Enter] Día {RESET}" if self.view == "day" else f"{C_MUTED} [Enter] Día {RESET}"
+            tab_b = f"{BG_SEL}{C_GREEN}{BOLD} [b] Hábitos {RESET}" if self.view == "habits" else f"{C_MUTED} [b] Hábitos {RESET}"
+            today_str = f"{C_MUTED}Hoy: {C_TEXT}{DIAS_CORTOS[today.weekday()]} {today.day:02d} {MESES[today.month][:3]} {today.year}{RESET}"
 
-        left_top = f" {C_BLUE}{BOLD}󰃭 CalTodo{RESET}  {tab_m} {tab_w} {tab_d}"
+        left_top = f" {C_BLUE}{BOLD}󰃭 CalTodo{RESET} {tab_m}{tab_w}{tab_d}{tab_b}"
         gap = max(1, cols - vis_len(left_top) - vis_len(today_str) - 1)
-        buf.append(move(1, 1) + left_top + (" " * gap) + today_str)
+        buf.append(move(1, 1) + trunc_ansi(left_top + (" " * gap) + today_str, cols))
 
         body_y = 2
         body_h = rows - 3
@@ -1033,6 +1408,8 @@ class CalTodoApp:
             self.render_month(buf, cols, body_y, body_h)
         elif self.view == "week":
             self.render_week(buf, cols, body_y, body_h)
+        elif self.view == "habits":
+            self.render_habits(buf, cols, body_y, body_h)
         else:
             self.render_day(buf, cols, body_y, body_h)
 
@@ -1044,6 +1421,276 @@ class CalTodoApp:
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
 
+    def render_habits(self, buf, cols: int, y: int, h: int):
+        today = date.today()
+        year = self.sel_date.year
+        inner_w = cols - 2
+
+        # --- 1) Caja superior: Mapa de calor anual estilo GitHub commits ---
+        show_legend = h >= 16
+        top_h = 11 if show_legend else 10
+        bot_h = max(4, h - top_h)
+
+        jan1 = date(year, 1, 1)
+        dec31 = date(year, 12, 31)
+        grid_start = jan1 - timedelta(days=jan1.weekday())
+        grid_end = dec31 + timedelta(days=(6 - dec31.weekday()))
+        num_weeks = ((grid_end - grid_start).days + 1) // 7
+
+        # Espaciado adaptativo: 2 chars por semana si cabe (cols >= 113), 1 char si es angosta
+        cell_step = 2 if (inner_w >= 5 + num_weeks * 2 + 2) else 1
+        grid_w = num_weeks * cell_step
+        pad_l = max(1, (inner_w - (5 + grid_w)) // 2)
+
+        single_mode = self.habit_map_mode == "single" and bool(self.habits)
+        sel_habit = self.habits[self.habit_idx] if self.habits else None
+        total_h = len(self.habits)
+
+        # Precomputar conjuntos de fechas completadas para velocidad
+        if single_mode and sel_habit:
+            sel_done_set = set(sel_habit["done"])
+            day_counts = None
+        else:
+            sel_done_set = None
+            day_counts = {}
+            prefix = f"{year:04d}-"
+            for hb in self.habits:
+                for ds in hb["done"]:
+                    if ds.startswith(prefix):
+                        day_counts[ds] = day_counts.get(ds, 0) + 1
+
+        # Estadísticas del año visible
+        if single_mode and sel_habit:
+            prefix = f"{year:04d}-"
+            active_days_yr = sum(1 for ds in sel_habit["done"] if ds.startswith(prefix))
+            perfect_days_yr = active_days_yr
+        else:
+            active_days_yr = len(day_counts) if day_counts else 0
+            perfect_days_yr = (
+                sum(1 for c in day_counts.values() if total_h > 0 and c >= total_h)
+                if day_counts
+                else 0
+            )
+
+        # Fila de encabezados de meses
+        month_chars = [" "] * (grid_w + 3)
+        month_spans = []
+        last_end = -2
+        for wk in range(num_weeks):
+            m_found = None
+            if wk == 0:
+                m_found = 1
+            else:
+                for wd in range(7):
+                    d_tmp = grid_start + timedelta(days=wk * 7 + wd)
+                    if d_tmp.year == year and d_tmp.day == 1:
+                        m_found = d_tmp.month
+                        break
+            if m_found is not None:
+                pos = wk * cell_step
+                if pos >= last_end + 1 and pos + 3 <= len(month_chars):
+                    lbl = MESES[m_found][:3]
+                    for ci, ch in enumerate(lbl):
+                        month_chars[pos + ci] = ch
+                    month_spans.append((pos, pos + 3, m_found))
+                    last_end = pos + 3
+
+        # Colorear el mes seleccionado en cian
+        hdr_parts = []
+        cursor_pos = 0
+        raw_m_line = "".join(month_chars[:grid_w])
+        for st_p, en_p, m_num in month_spans:
+            if st_p > cursor_pos:
+                hdr_parts.append(raw_m_line[cursor_pos:st_p])
+            col_m = f"{C_CYAN}{BOLD}" if m_num == self.sel_date.month else C_MUTED
+            hdr_parts.append(f"{col_m}{raw_m_line[st_p:en_p]}{RESET}")
+            cursor_pos = en_p
+        if cursor_pos < len(raw_m_line):
+            hdr_parts.append(raw_m_line[cursor_pos:])
+
+        hm_lines = [(" " * (pad_l + 5)) + "".join(hdr_parts)]
+
+        # 7 filas (Lun..Dom)
+        row_labels = ["Lun", "   ", "Mié", "   ", "Vie", "   ", "Dom"]
+        for wd in range(7):
+            cells = []
+            for wk in range(num_weeks):
+                d = grid_start + timedelta(days=wk * 7 + wd)
+                trail = " " if cell_step == 2 else ""
+                if d.year != year:
+                    cells.append(" " * cell_step)
+                    continue
+
+                iso = d.isoformat()
+                is_sel = d == self.sel_date
+                is_future = d > today
+
+                if single_mode and sel_done_set is not None:
+                    cnt = 1 if iso in sel_done_set else 0
+                    denom = 1
+                else:
+                    cnt = day_counts.get(iso, 0) if day_counts else 0
+                    denom = total_h
+
+                if is_sel:
+                    sym = "■" if cnt > 0 else ("·" if is_future else "□")
+                    cells.append(f"{BG_CURSOR}{FG_DARK}{sym}{RESET}{trail}")
+                elif is_future and cnt == 0:
+                    cells.append(f"{C_GH_FUTURE}·{RESET}{trail}")
+                elif cnt == 0 or denom == 0:
+                    cells.append(f"{C_GH_0}▪{RESET}{trail}")
+                else:
+                    ratio = cnt / denom
+                    if ratio >= 0.99:
+                        col = C_GH_4
+                    elif ratio >= 0.66:
+                        col = C_GH_3
+                    elif ratio >= 0.34:
+                        col = C_GH_2
+                    else:
+                        col = C_GH_1
+                    cells.append(f"{col}■{RESET}{trail}")
+
+            lbl_col = C_CYAN if wd == self.sel_date.weekday() else C_MUTED
+            hm_lines.append(
+                f"{' ' * pad_l}{lbl_col}{row_labels[wd]}{RESET}  {''.join(cells)}"
+            )
+
+        # Línea inferior del mapa: leyenda + detalle del día seleccionado
+        if show_legend:
+            sel_iso = self.sel_date.isoformat()
+            if single_mode and sel_habit:
+                day_state = (
+                    f"{C_GREEN}✓ hecho{RESET}"
+                    if sel_iso in sel_habit["done"]
+                    else f"{C_MUTED}pendiente{RESET}"
+                )
+                stat_str = (
+                    f"{C_CYAN}{self.sel_date.strftime('%d %b')}{RESET}: {day_state}  "
+                    f"{C_BORDER}│{RESET}  {C_MUTED}Mejor racha:{RESET} {C_YELLOW}{habit_best_streak(sel_habit)}d{RESET}  "
+                    f"{C_BORDER}│{RESET}  {C_MUTED}{year}:{RESET} {C_GREEN}{active_days_yr}d{RESET}"
+                )
+            else:
+                sel_cnt = self.habits_done_count_on(self.sel_date)
+                stat_str = (
+                    f"{C_CYAN}{self.sel_date.strftime('%d %b')}{RESET}: {C_GREEN}{sel_cnt}/{total_h}{RESET}  "
+                    f"{C_BORDER}│{RESET}  {C_MUTED}Activos:{RESET} {C_GREEN}{active_days_yr}d{RESET}  "
+                    f"{C_BORDER}│{RESET}  {C_MUTED}100%:{RESET} {C_YELLOW}{perfect_days_yr}d{RESET}"
+                )
+            legend = (
+                f"{C_MUTED}Menos {C_GH_0}▪ {C_GH_1}■ {C_GH_2}■ {C_GH_3}■ {C_GH_4}■ {C_MUTED}Más{RESET}"
+            )
+            if inner_w >= vis_len(stat_str) + vis_len(legend) + 6:
+                gap_l = inner_w - vis_len(stat_str) - vis_len(legend) - 4
+                hm_lines.append(f"  {stat_str}{' ' * gap_l}{legend}  ")
+            else:
+                hm_lines.append(f"  {stat_str}")
+
+        if single_mode and sel_habit:
+            hm_title = f"󰕮 {year} · {trunc(sel_habit['title'], 32)} [Tab: Todos]"
+            hm_badge = f"{active_days_yr}d"
+        else:
+            hm_title = f"󰕮 Progreso {year} · Todos los hábitos [Tab: Individual]"
+            hm_badge = f"{active_days_yr} días"
+
+        draw_box(
+            buf, 1, y, cols, top_h,
+            title=hm_title,
+            badge=hm_badge,
+            border_col=C_GREEN,
+            title_col=C_GREEN,
+            badge_col=C_CYAN,
+            lines=hm_lines,
+        )
+
+        # --- 2) Caja inferior: Lista de hábitos diarios ---
+        bot_y = y + top_h
+        bot_inner_h = bot_h - 2
+        sel_iso = self.sel_date.isoformat()
+        done_on_sel = self.habits_done_count_on(self.sel_date)
+        day_tag = "HOY" if self.sel_date == today else f"{DIAS_CORTOS[self.sel_date.weekday()]} {self.sel_date.day:02d} {MESES[self.sel_date.month][:3]}"
+
+        b_lines = []
+        if not self.habits:
+            b_lines.append("")
+            b_lines.append(f"  {C_MUTED}Aún no tienes hábitos diarios registrados.{RESET}")
+            b_lines.append(f"  {C_MUTED}Pulsa {C_GREEN}a{C_MUTED} para agregar tu primer hábito (ej. Leer 20 min, Ejercicio).{RESET}")
+        else:
+            self.habit_idx = max(0, min(self.habit_idx, len(self.habits) - 1))
+            list_h = max(1, bot_inner_h - 1)  # 1 fila para encabezados
+            if self.habit_idx < self.habit_scroll:
+                self.habit_scroll = self.habit_idx
+            elif self.habit_idx >= self.habit_scroll + list_h:
+                self.habit_scroll = self.habit_idx - list_h + 1
+
+            # 7 días terminando en sel_date
+            last7 = [self.sel_date - timedelta(days=i) for i in range(6, -1, -1)]
+            right_w = 27  # strip(13) + "  "(2) + streak(5) + "  "(2) + year(4) + " "(1)
+            title_w = max(8, inner_w - 5 - right_w - 2)
+
+            hdr_days = " ".join(
+                f"{C_CYAN}{BOLD}{DIAS_INICIAL[d.weekday()]}{RESET}"
+                if i == 6
+                else f"{C_MUTED}{DIAS_INICIAL[d.weekday()]}{RESET}"
+                for i, d in enumerate(last7)
+            )
+            hdr_line = (
+                f"     {C_MUTED}{pad_ansi('Hábito', title_w)}{RESET}  "
+                f"{hdr_days}  "
+                f"{C_MUTED}{'Racha':>5}  {str(year):>4}{RESET} "
+            )
+            b_lines.append(hdr_line)
+
+            visible = self.habits[self.habit_scroll : self.habit_scroll + list_h]
+            for off, hb in enumerate(visible):
+                abs_i = self.habit_scroll + off
+                is_sel = abs_i == self.habit_idx
+                bg = BG_SEL if is_sel else ""
+                done_set = set(hb["done"])
+                is_done = sel_iso in done_set
+
+                ptr = f"{C_GREEN}▸{RESET}{bg}" if is_sel else " "
+                icon = f"{C_GREEN}󰄲{RESET}{bg}" if is_done else f"{C_BLUE}󰄱{RESET}{bg}"
+                t_col = f"{C_TEXT}{BOLD}" if is_sel else C_TEXT
+                name_part = pad_ansi(f"{t_col}{trunc(hb['title'], title_w)}{RESET}{bg}", title_w)
+
+                strip_cells = []
+                for idx_d, d7 in enumerate(last7):
+                    d7_done = d7.isoformat() in done_set
+                    if idx_d == 6:
+                        c_cell = f"{C_GREEN}■{RESET}{bg}" if d7_done else f"{C_CYAN}□{RESET}{bg}"
+                    else:
+                        c_cell = f"{C_GREEN}■{RESET}{bg}" if d7_done else f"{C_GH_0}▪{RESET}{bg}"
+                    strip_cells.append(c_cell)
+                strip_str = " ".join(strip_cells)
+
+                st = habit_current_streak(hb, today)
+                done_today = today.isoformat() in done_set
+                if st > 0:
+                    st_col = C_YELLOW if done_today else C_MUTED
+                    st_str = f"{st_col}󰈸{st:3d}d{RESET}{bg}"
+                else:
+                    st_str = f"{C_MUTED}    —{RESET}{bg}"
+
+                yc = habit_year_count(hb, year)
+                yr_str = f"{C_PURPLE}{yc:3d}d{RESET}{bg}"
+
+                row_line = (
+                    f"{bg} {ptr} {icon} {name_part}  "
+                    f"{strip_str}  {st_str}  {yr_str} {RESET}"
+                )
+                b_lines.append(pad_ansi(row_line, inner_w) if is_sel else row_line)
+
+        draw_box(
+            buf, 1, bot_y, cols, bot_h,
+            title=f"󰑐 Hábitos Diarios · {day_tag} ({self.sel_date.strftime('%d/%m/%Y')})",
+            badge=f"{done_on_sel}/{len(self.habits)}",
+            border_col=C_BLUE,
+            title_col=C_BLUE,
+            badge_col=C_GREEN if (self.habits and done_on_sel == len(self.habits)) else C_PURPLE,
+            lines=b_lines,
+        )
+
     def render_day_preview_lines(self, d: date, inner_w: int, max_lines: int):
         lines = []
         agenda = self.agenda_for_date(d)
@@ -1054,7 +1701,7 @@ class CalTodoApp:
             lines.append(f"   {C_MUTED}Sin clases ni eventos.{RESET}")
         else:
             for ev in agenda:
-                if len(lines) >= max_lines - 4:
+                if len(lines) >= max_lines - 5:
                     lines.append(f"   {C_MUTED}… (+ más en vista de día){RESET}")
                     break
                 is_cls = ev.get("recurring")
@@ -1068,17 +1715,18 @@ class CalTodoApp:
                 t = trunc(ev.get("title", ""), max(8, inner_w - 8 - len(h_str)))
                 lines.append(f"   {ico} {h_col}{h_str}{RESET}  {C_TEXT}{t}{RESET}")
                 desc = ev.get("desc", "").strip()
-                if desc and len(lines) < max_lines - 4:
+                if desc and len(lines) < max_lines - 5:
                     lines.append(f"       {C_MUTED}{trunc(desc, max(8, inner_w - 9))}{RESET}")
 
         lines.append("")
         done_c = sum(1 for t in tasks if t["status"] == "done")
         lines.append(f" {C_BLUE}{BOLD} Tareas ({done_c}/{len(tasks)}){RESET}")
+        habit_reserve = 2 if self.habits else 0
         if not tasks:
             lines.append(f"   {C_MUTED}Sin tareas para este día.{RESET}")
         else:
             for idx, t in enumerate(tasks, 1):
-                if len(lines) >= max_lines:
+                if len(lines) >= max_lines - habit_reserve:
                     lines.append(f"   {C_MUTED}… (+ más en vista de día){RESET}")
                     break
                 num = f"{idx:02d}"
@@ -1091,6 +1739,14 @@ class CalTodoApp:
                 txt = trunc(t["text"], max(8, inner_w - 11 - tag_w - star_w))
                 style = f"{C_MUTED}{STRIKE}" if is_done else C_TEXT
                 lines.append(f"   {C_MUTED}{num} {icon} {star}{style}{txt}{RESET}{tag}")
+
+        if self.habits and len(lines) + 2 <= max_lines:
+            hc = self.habits_done_count_on(d)
+            h_col = C_GREEN if hc == len(self.habits) else C_CYAN
+            lines.append("")
+            lines.append(
+                f" {C_GREEN}{BOLD}󰑐 Hábitos{RESET} {h_col}{hc}/{len(self.habits)}{RESET}  {C_MUTED}([b] para marcar){RESET}"
+            )
 
         return lines
 
@@ -1340,7 +1996,6 @@ class CalTodoApp:
         while len(left_lines) < list_h:
             left_lines.append("")
 
-        # Barra de detalle del renglón seleccionado
         sel_row = h_rows[self.hour_idx]
         sel_ev = sel_row["event"]
         sel_span = sel_row["span"]
@@ -1432,7 +2087,7 @@ class CalTodoApp:
                 f" {C_BLUE}h/j/k/l{C_MUTED} mover  "
                 f"{C_BLUE}H/L{C_MUTED} {'mes' if self.view == 'month' else 'sem'}  "
                 f"{C_BLUE}Enter{C_MUTED} horas  "
-                f"{C_BLUE}m/w{C_MUTED} mes/sem  "
+                f"{C_GREEN}b{C_MUTED} hábitos  "
                 f"{C_BLUE}a{C_MUTED} +tarea  "
                 f"{C_BLUE}e{C_MUTED} +evento  "
                 f"{C_PURPLE}T{C_MUTED} to-do  "
@@ -1440,6 +2095,20 @@ class CalTodoApp:
                 f"{C_CYAN}r{C_MUTED} horario  "
                 f"{C_BLUE}?{C_MUTED} ayuda  "
                 f"{C_BLUE}q{C_MUTED} salir{RESET}"
+            )
+        elif self.view == "habits":
+            keys = (
+                f" {C_BLUE}j/k{C_MUTED} hábito  "
+                f"{C_BLUE}h/l{C_MUTED} ±día  "
+                f"{C_BLUE}H/L{C_MUTED} ±sem  "
+                f"{C_GREEN}x/Esp{C_MUTED} marcar  "
+                f"{C_GREEN}a{C_MUTED} +hábito  "
+                f"{C_BLUE}e{C_MUTED} editar  "
+                f"{C_BLUE}d{C_MUTED} borrar  "
+                f"{C_CYAN}Tab{C_MUTED} mapa  "
+                f"{C_BLUE}t{C_MUTED} hoy  "
+                f"{C_BLUE}v{C_MUTED} json  "
+                f"{C_BLUE}?{C_MUTED} ayuda{RESET}"
             )
         else:
             keys = (
@@ -1450,50 +2119,65 @@ class CalTodoApp:
                 f"{C_BLUE}a{C_MUTED} +tarea  "
                 f"{C_BLUE}x{C_MUTED} hecha  "
                 f"{C_YELLOW}!{C_MUTED} imp  "
-                f"{C_BLUE}d{C_MUTED} borrar  "
+                f"{C_GREEN}b{C_MUTED} hábitos  "
                 f"{C_PURPLE}T{C_MUTED} to-do  "
                 f"{C_BLUE}Esc{C_MUTED} volver{RESET}"
             )
 
         line = f" {self.status_msg}" if self.status_msg else keys
-        buf.append(move(rows, 1) + pad_ansi(line, cols))
+        buf.append(move(rows, 1) + pad_ansi(trunc_ansi(line, cols), cols))
 
     def render_modal(self, buf, cols: int, rows: int):
         m = self.modal
         if m["type"] == "help":
-            w = min(66, cols - 4)
             help_lines = [
                 "",
                 f" {C_PURPLE}{BOLD}Navegación general (estilo Neovim){RESET}",
-                f"  {C_BLUE}h / j / k / l{C_TEXT}   Moverse por días, horas o tareas",
-                f"  {C_BLUE}H / L{C_TEXT}           Mes / semana / día anterior o siguiente",
-                f"  {C_BLUE}m / w{C_TEXT}           Cambiar entre vista Mensual y Semanal",
-                f"  {C_BLUE}Enter{C_TEXT}           Abrir día seleccionado (00:00–23:00)",
-                f"  {C_BLUE}t{C_TEXT}               Ir al día de hoy",
-                f"  {C_PURPLE}T{C_TEXT}               Abrir interfaz to-do (con LaTeX)",
-                f"  {C_BLUE}v{C_TEXT}               Editar {TODO_FILE.name} en Neovim",
-                f"  {C_CYAN}r{C_TEXT}               Editar horario.json en Neovim",
+                f"  {C_BLUE}m / w / Enter / b{C_TEXT}  Vistas: Mes, Semana, Día y Hábitos",
+                f"  {C_BLUE}h / j / k / l{C_TEXT}      Moverse por días, horas, tareas o hábitos",
+                f"  {C_BLUE}H / L{C_TEXT}              Mes / semana / día anterior o siguiente",
+                f"  {C_BLUE}t{C_TEXT}                  Saltar al día de hoy",
+                f"  {C_PURPLE}T{C_TEXT}                  Abrir interfaz to-do (con LaTeX)",
+                f"  {C_BLUE}v{C_TEXT}                  Editar {TODO_FILE.name} (o habits.json en Hábitos)",
+                f"  {C_CYAN}r{C_TEXT}                  Editar horario.json en Neovim",
                 "",
-                f" {C_PURPLE}{BOLD}Tareas y Eventos{RESET}",
-                f"  {C_BLUE}a / A{C_TEXT}           Nueva tarea (con fecha / sin fecha)",
-                f"  {C_BLUE}e{C_TEXT}               Nuevo evento (título, inicio, fin, desc)",
-                f"  {C_BLUE}c / Enter{C_TEXT}       Editar evento en la hora seleccionada",
-                f"  {C_BLUE}x / Espacio{C_TEXT}     Marcar tarea como hecha/pendiente",
-                f"  {C_YELLOW}! / i{C_TEXT}           Marcar/quitar tarea importante (\\task!)",
-                f"  {C_BLUE}d{C_TEXT}               Borrar tarea o evento seleccionado",
-                f"  {C_BLUE}Tab{C_TEXT}             Alternar panel Horas ↔ Tareas",
+                f" {C_GREEN}{BOLD}Vista de Hábitos [b] (Mapa anual estilo GitHub){RESET}",
+                f"  {C_GREEN}x / Espacio / ⏎{C_TEXT}    Marcar o desmarcar hábito en el día seleccionado",
+                f"  {C_GREEN}a / +{C_TEXT}              Añadir un nuevo hábito diario",
+                f"  {C_BLUE}e / c{C_TEXT}              Renombrar hábito seleccionado",
+                f"  {C_BLUE}d{C_TEXT}                  Borrar hábito seleccionado",
+                f"  {C_BLUE}J / K{C_TEXT}              Reordenar hábito abajo / arriba",
+                f"  {C_CYAN}Tab{C_TEXT}                Alternar mapa: Todos los hábitos ↔ Solo seleccionado",
+                f"  {C_BLUE}h / l  ·  H / L{C_TEXT}    Mover día (±1 día / ±1 semana) · < / > cambiar año",
                 "",
-                f" {C_MUTED}Pulsa Esc / q / ? para cerrar.{RESET}",
+                f" {C_PURPLE}{BOLD}Tareas y Eventos (Mes / Semana / Día){RESET}",
+                f"  {C_BLUE}a / A{C_TEXT}              Nueva tarea (con fecha / sin fecha)",
+                f"  {C_BLUE}e / Enter{C_TEXT}          Nuevo o editar evento (título, inicio, fin, desc)",
+                f"  {C_BLUE}x / ! / d{C_TEXT}          Hecha, importante (\\task!) o borrar",
+                "",
+                f" {C_PURPLE}{BOLD}Flags CLI{RESET}",
+                f"  {C_CYAN}cal-to-do -b{C_TEXT}       Abrir directo en Hábitos (-w semana, -d día)",
+                f"  {C_CYAN}cal-to-do -p{C_TEXT}       Imprimir hábitos de hoy estáticos (ideal .zshrc)",
+                f"  {C_CYAN}cal-to-do ~/f.tex{C_TEXT}  Usar archivo .tex personalizado",
+                "",
+                f" {C_MUTED}j/k scroll · Pulsa Esc / q / ? para cerrar.{RESET}",
             ]
+            max_line_w = max(vis_len(ln) for ln in help_lines)
+            w = min(max(78, max_line_w + 4), cols - 4)
             h = min(len(help_lines) + 2, rows - 2)
+            vis_h = max(1, h - 2)
+            max_scroll = max(0, len(help_lines) - vis_h)
+            scroll = max(0, min(m.get("scroll", 0), max_scroll))
+            m["scroll"] = scroll
+            badge = f"{scroll + 1}-{scroll + vis_h}/{len(help_lines)}" if max_scroll > 0 else "?"
             x = max(1, (cols - w) // 2 + 1)
             y = max(1, (rows - h) // 2 + 1)
             draw_box(
                 buf, x, y, w, h,
-                title="󰋖 Atajos de teclado",
-                badge="?",
+                title="󰋖 Ayuda · Atajos, Hábitos y Flags",
+                badge=badge,
                 border_col=C_PURPLE,
-                lines=help_lines[: h - 2],
+                lines=help_lines[scroll : scroll + vis_h],
                 bg=BG_MODAL,
             )
             return
@@ -1519,7 +2203,7 @@ class CalTodoApp:
             return
 
         if m["type"] == "form":
-            w = min(62, cols - 4)
+            w = min(64, cols - 4)
             f_lines = [""]
             for i, fld in enumerate(m["fields"]):
                 active = i == m["focus"]
@@ -1536,7 +2220,7 @@ class CalTodoApp:
                     ch = vis[rel] if rel < len(vis) else " "
                     after = vis[rel + 1 :] if rel < len(vis) else ""
                     box_txt = f"{BG_SEL}{C_TEXT} {before}\033[7m{ch}\033[27m{after}"
-                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}{BG_MODAL}")
+                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}")
                 else:
                     f_lines.append(
                         f" {C_MUTED} {trunc(val, max_v) or '—'}{RESET}"
@@ -1576,5 +2260,34 @@ class CalTodoApp:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
 
 
+def main():
+    global TODO_FILE
+    args = sys.argv[1:]
+    start_view = "month"
+    static_habits = False
+
+    for arg in args:
+        if arg in ("-h", "--help"):
+            print_cli_help()
+            return
+        elif arg in ("-p", "--print", "--static"):
+            static_habits = True
+        elif arg in ("-b", "--habits", "habits", "habitos"):
+            start_view = "habits"
+        elif arg in ("-w", "--week", "week"):
+            start_view = "week"
+        elif arg in ("-d", "--day", "day"):
+            start_view = "day"
+        elif arg in ("-m", "--month", "month"):
+            start_view = "month"
+        elif not arg.startswith("-"):
+            TODO_FILE = Path(arg).expanduser()
+
+    if static_habits:
+        print_static_habits()
+    else:
+        CalTodoApp(start_view=start_view).run()
+
+
 if __name__ == "__main__":
-    CalTodoApp().run()
+    main()

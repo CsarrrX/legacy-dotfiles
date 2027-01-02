@@ -34,3 +34,4 @@ export VISUAL="nvim"
 
 fastfetch
 to-do -p
+cal-to-do -p

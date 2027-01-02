@@ -8,7 +8,8 @@ Uso:
   to-do all              -> Abre la TUI directo en Vista 2 (Todas Pendientes)
   to-do -p / --print     -> Imprime Vista 1 estática (ideal para .zshrc)
   to-do -p all           -> Imprime Vista 2 estática
-  to-do /ruta/file.tex   -> Usa un archivo .tex específico
+  to-do /ruta/file.tex   -> Usa o crea un archivo .tex independiente
+  to-do -h / --help      -> Muestra ayuda por línea de comandos
 """
 
 import base64
@@ -120,6 +121,35 @@ def trunc(s: str, max_w: int) -> str:
     return "".join(out)
 
 
+def trunc_ansi(s: str, max_w: int) -> str:
+    """Trunca texto con códigos ANSI respetando su ancho visual."""
+    if max_w <= 0:
+        return ""
+    if vis_len(s) <= max_w:
+        return s
+    out = []
+    w = 0
+    i = 0
+    n = len(s)
+    target = max(0, max_w - 1)
+    while i < n:
+        if s[i] == "\033":
+            m = ANSI_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        cw = char_width(s[i])
+        if w + cw > target:
+            out.append("…")
+            out.append(RESET)
+            break
+        out.append(s[i])
+        w += cw
+        i += 1
+    return "".join(out)
+
+
 def pad_ansi(s: str, width: int) -> str:
     v = vis_len(s)
     return s + (" " * (width - v)) if v < width else s
@@ -221,6 +251,7 @@ def clean_tex_preamble(text: str) -> str:
 
 def load_todos(todo_file: Path):
     if not todo_file.exists():
+        todo_file.parent.mkdir(parents=True, exist_ok=True)
         todo_file.write_text(
             "\\task Supongamos que $f$ es suave y que $\\mathcal{M}, \\mathcal{G}$ son variedades.\n"
             "\\done Revisar los apuntes de la integral: $\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$\n"
@@ -499,6 +530,29 @@ def format_date_badge(d: date | None, bg: str = "") -> tuple[str, int]:
     return f"{col}{txt}{RESET}{bg}", len(txt)
 
 
+def print_cli_help():
+    print(
+        f"{C_BLUE}{BOLD}to-do{RESET} — Gestor de tareas LaTeX (Kitty) vinculado a ~/.todo.tex y cal-to-do\n\n"
+        f"{C_PURPLE}{BOLD}Uso y flags:{RESET}\n"
+        f"  {C_CYAN}to-do{RESET}                      Abre la TUI en Vista 1 (Hoy e Importantes)\n"
+        f"  {C_CYAN}to-do all{RESET} | {C_CYAN}-a{RESET} | {C_CYAN}--all{RESET}     Abre la TUI en Vista 2 (Todas las Pendientes)\n"
+        f"  {C_CYAN}to-do today{RESET} | {C_CYAN}--today{RESET}      Fuerza Vista 1 (Hoy e Importantes)\n"
+        f"  {C_CYAN}to-do -p{RESET} | {C_CYAN}--print{RESET}         Imprime vista estática (alias: --static, ideal .zshrc)\n"
+        f"  {C_CYAN}to-do -p all{RESET}               Imprime Vista 2 estática\n"
+        f"  {C_CYAN}to-do /ruta/archivo.tex{RESET}    Usa o crea un archivo de tareas independiente\n"
+        f"  {C_CYAN}to-do -h{RESET} | {C_CYAN}--help{RESET}          Muestra esta ayuda\n\n"
+        f"{C_PURPLE}{BOLD}Archivos extra de tareas:{RESET}\n"
+        f"  Cualquier argumento que no empiece con '-' (ni sea 'all'/'today') se usa como\n"
+        f"  archivo .tex en lugar de ~/.todo.tex. Si no existe, se crea automáticamente.\n"
+        f"  Puedes combinar flags y archivo en cualquier orden (ej. {C_CYAN}to-do -p all ~/tesis.tex{RESET}).\n"
+        f"  Dentro de la TUI, {C_PURPLE}c{RESET} abre cal-to-do con ese mismo archivo y {C_BLUE}v{RESET} lo edita en nvim.\n\n"
+        f"{C_PURPLE}{BOLD}Sintaxis dentro del .tex:{RESET}\n"
+        f"  {C_MUTED}\\task Texto normal o con $LaTeX$ @YYYY-MM-DD{RESET}\n"
+        f"  {C_MUTED}\\task! Tarea importante @DD/MM/YYYY{RESET}\n"
+        f"  {C_MUTED}\\done Tarea completada{RESET}\n"
+    )
+
+
 # --- Modo Estático (imprime debajo de fastfetch en .zshrc) ---
 def print_static(todo_file: Path, view: str = "today"):
     tasks, meta = load_todos(todo_file)
@@ -545,7 +599,6 @@ def print_static(todo_file: Path, view: str = "today"):
                     if img_cols > avail_cols:
                         img_rows = max(1, round(img_rows * avail_cols / img_cols))
 
-                    # Encabezado + fecha a la derecha si cabe sin solaparse
                     right_tag = ""
                     if d_badge:
                         used_cols = min(img_cols, avail_cols)
@@ -669,6 +722,9 @@ def draw_box(
 
     for i in range(h - 2):
         content = lines[i] if i < len(lines) else ""
+        content = trunc_ansi(content, inner)
+        if bg:
+            content = content.replace(RESET, RESET + bg)
         row_str = (
             f"{bg}{border_col}│{RESET}{bg}"
             f"{pad_ansi(content, inner)}"
@@ -726,13 +782,21 @@ class TodoTUI:
         self.modal = {"type": "confirm", "prompt": prompt, "on_confirm": on_confirm}
 
     def open_help_modal(self):
-        self.modal = {"type": "help"}
+        self.modal = {"type": "help", "scroll": 0}
 
     def handle_modal_key(self, key: str):
         m = self.modal
         if m["type"] == "help":
             if key in ("ESC", "q", "?", "ENTER", " "):
                 self.modal = None
+            elif key in ("j", "DOWN"):
+                m["scroll"] = m.get("scroll", 0) + 1
+            elif key in ("k", "UP"):
+                m["scroll"] = max(0, m.get("scroll", 0) - 1)
+            elif key == "g":
+                m["scroll"] = 0
+            elif key == "G":
+                m["scroll"] = 999
             return
         if m["type"] == "confirm":
             if key in ("s", "S", "y", "Y", "ENTER"):
@@ -1094,33 +1158,49 @@ class TodoTUI:
     def render_modal(self, buf, cols: int, rows: int):
         m = self.modal
         if m["type"] == "help":
-            w = min(64, cols - 4)
             h_lines = [
                 "",
                 f" {C_PURPLE}{BOLD}Vistas y navegación (Neovim){RESET}",
                 f"  {C_BLUE}1 / 2 / Tab{C_TEXT}     Cambiar: Hoy e Importantes ↔ Todas Pendientes",
                 f"  {C_BLUE}j / k / g / G{C_TEXT}   Subir, bajar, ir al inicio o al final",
-                f"  {C_PURPLE}c{C_TEXT}               Abrir cal-to-do (calendario y horario)",
+                f"  {C_PURPLE}c{C_TEXT}               Abrir cal-to-do (con el archivo .tex actual)",
                 f"  {C_BLUE}v{C_TEXT}               Editar {self.todo_file.name} en Neovim",
                 "",
                 f" {C_PURPLE}{BOLD}Acciones sobre tareas{RESET}",
                 f"  {C_BLUE}x / Espacio{C_TEXT}     Marcar como hecha o pendiente (\\task ↔ \\done)",
                 f"  {C_YELLOW}! / i{C_TEXT}           Marcar o quitar importante (\\task!)",
-                f"  {C_BLUE}a{C_TEXT}               Agregar nueva tarea (con LaTeX, fecha e imp.)",
+                f"  {C_BLUE}a{C_TEXT}               Agregar nueva tarea (LaTeX, fecha e imp.)",
                 f"  {C_BLUE}d{C_TEXT}               Borrar tarea seleccionada",
                 "",
-                f" {C_MUTED}Sintaxis en .todo.tex: \\task! Texto @YYYY-MM-DD{RESET}",
-                f" {C_MUTED}Pulsa Esc / q / ? para cerrar.{RESET}",
+                f" {C_PURPLE}{BOLD}Flags CLI y archivos extra (.tex){RESET}",
+                f"  {C_CYAN}to-do{C_TEXT}                   Abre TUI en Vista 1 (~/.todo.tex)",
+                f"  {C_CYAN}to-do -p / --print{C_TEXT}      Imprime vista estática (--static, ideal .zshrc)",
+                f"  {C_CYAN}to-do all / -a / --all{C_TEXT}  Abre o imprime Vista 2 (ej. to-do -p all)",
+                f"  {C_CYAN}to-do today / --today{C_TEXT}   Fuerza Vista 1 (Hoy e Importantes)",
+                f"  {C_CYAN}to-do ~/ruta/otro.tex{C_TEXT}   Usa o crea un archivo de tareas independiente",
+                f"  {C_CYAN}to-do -p all ~/f.tex{C_TEXT}    Flags y ruta se combinan en cualquier orden",
+                f"  {C_CYAN}to-do -h / --help{C_TEXT}       Muestra esta referencia en terminal",
+                "",
+                f" {C_MUTED}Sintaxis .tex: \\task[!] Texto @YYYY-MM-DD (o @DD/MM/YYYY) · soporta LaTeX{RESET}",
+                f" {C_MUTED}Extra: si el .tex no existe se crea solo; 'c' y 'v' usan ese mismo archivo.{RESET}",
+                f" {C_MUTED}j/k scroll · Esc / q / ? para cerrar.{RESET}",
             ]
+            max_line_w = max(vis_len(ln) for ln in h_lines)
+            w = min(max(80, max_line_w + 4), cols - 4)
             h = min(len(h_lines) + 2, rows - 2)
+            vis_h = max(1, h - 2)
+            max_scroll = max(0, len(h_lines) - vis_h)
+            scroll = max(0, min(m.get("scroll", 0), max_scroll))
+            m["scroll"] = scroll
+            badge = f"{scroll + 1}-{scroll + vis_h}/{len(h_lines)}" if max_scroll > 0 else "?"
             x = max(1, (cols - w) // 2 + 1)
             y = max(1, (rows - h) // 2 + 1)
             draw_box(
                 buf, x, y, w, h,
-                title="󰋖 Atajos de teclado",
-                badge="?",
+                title="󰋖 Ayuda · Atajos, Flags y Archivos Extra",
+                badge=badge,
                 border_col=C_PURPLE,
-                lines=h_lines[: h - 2],
+                lines=h_lines[scroll : scroll + vis_h],
                 bg=BG_MODAL,
             )
             return
@@ -1163,7 +1243,7 @@ class TodoTUI:
                     ch = vis[rel] if rel < len(vis) else " "
                     after = vis[rel + 1 :] if rel < len(vis) else ""
                     box_txt = f"{BG_SEL}{C_TEXT} {before}\033[7m{ch}\033[27m{after}"
-                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}{BG_MODAL}")
+                    f_lines.append(f" {pad_ansi(box_txt, w - 4)}{RESET}")
                 else:
                     f_lines.append(f" {C_MUTED} {trunc(val, max_v) or '—'}{RESET}")
                 f_lines.append("")
@@ -1208,7 +1288,10 @@ def main():
     todo_file = DEFAULT_TODO_FILE
 
     for arg in args:
-        if arg in ("-p", "--print", "--static"):
+        if arg in ("-h", "--help"):
+            print_cli_help()
+            return
+        elif arg in ("-p", "--print", "--static"):
             static_mode = True
         elif arg in ("all", "--all", "-a"):
             start_view = "all"
